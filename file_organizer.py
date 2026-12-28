@@ -26,7 +26,7 @@ DEFAULT = {
         {"name": "방화벽", "keywords": "방화벽|FW|palo|NGF", "exts": "", "date": "N"},
         {"name": "프록시", "keywords": "프록시|proxy|SWG|skyhigh|menlo", "exts": "", "date": "N"},
         {"name": "관제장비", "keywords": "관제|TAP|IDS|sandbox|샌드박스", "exts": "", "date": "N"},
-        {"name": FALLBACK, "keywords": "", "exts": "", "date": "Y"},
+        {"name": FALLBACK, "keywords": "", "exts": "", "date": "M"},
     ],
 }
 
@@ -211,7 +211,7 @@ class App:
 
     def normalize(self):
         if not any(r["name"] == FALLBACK for r in self.rules):
-            self.rules.append({"name": FALLBACK, "keywords": "", "exts": "", "date": "Y"})
+            self.rules.append({"name": FALLBACK, "keywords": "", "exts": "", "date": "M"})
         self.rules.sort(key=lambda r: r["name"] == FALLBACK)
 
     def save(self):
