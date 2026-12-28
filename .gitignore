@@ -1,4 +1,5 @@
 rules.json
+rules.json.*
 logs/
 build/
 dist/
