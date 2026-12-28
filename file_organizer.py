@@ -10,7 +10,7 @@ RULES_FILE = os.path.join(BASE, "rules.json")
 LOGDIR = os.path.join(BASE, "logs")
 FALLBACK = "미분류"
 DATE_LABELS = {"N": "없음", "M": "월별", "Y": "일별"}
-ACTIONS = ("move", "keep")
+ACTIONS = ("move", "keep", "group")  # group은 미분류만: 이름+시기로 묶어 tasks/연-월
 CHECK, UNCHECK, NOCHECK = "☑", "☐", "—"
 
 # 옮기지 않는 파일: 받는 중인 파일, 임시/시스템 파일
@@ -21,13 +21,19 @@ BAD_CHARS = '<>:"/\\|?*'
 RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
 
 
-def new_rule(name="", keywords=None, exts=None, dest="", date="N", action="move", word=False):
+def new_rule(name="", keywords=None, exts=None, dest="", date="N", action="move", word=False, window=14):
     return {"name": name, "keywords": list(keywords or []), "exts": list(exts or []),
-            "dest": dest, "date": date, "action": action, "word": word}
+            "dest": dest, "date": date, "action": action, "word": word, "window": window}
 
 
-DEFAULT = {"sources": [], "dst": "", "skip_today": False, "dirs": True,
-           "rules": [new_rule(FALLBACK, date="Y")],
+def new_project(name="", keywords=None, word=False, status="active"):
+    return {"name": name, "keywords": list(keywords or []), "word": word, "status": status,
+            "created": f"{datetime.date.today():%Y-%m-%d}", "done": ""}
+
+
+DEFAULT = {"sources": [], "dst": "", "min_age": 7, "dirs": True,
+           "rules": [new_rule(FALLBACK, action="group")], "projects": [],
+           "auto": {"time": "12:30"},
            "cleanup": {"staging": "", "output": "", "window": 14, "explode": []}}
 
 
@@ -63,7 +69,29 @@ def migrate(raw):
     elif raw.get("src"):
         data["sources"] = [raw["src"]]
     data["dst"] = raw.get("dst", "") or ""
-    data["skip_today"] = bool(raw.get("skip_today", False))
+    if "min_age" in raw:
+        try:
+            data["min_age"] = max(0, int(raw["min_age"]))
+        except (TypeError, ValueError):
+            data["min_age"] = 7
+    else:  # 예전 '오늘 수정한 파일 제외' 옵션
+        data["min_age"] = 1 if raw.get("skip_today") else 0
+    a = raw.get("auto") if isinstance(raw.get("auto"), dict) else {}
+    t = str(a.get("time", "12:30"))
+    data["auto"] = {"time": t if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t) else "12:30"}
+    projects = []
+    for x in raw.get("projects", []):
+        if not isinstance(x, dict) or not str(x.get("name") or "").strip():
+            continue
+        pr = new_project(str(x["name"]).strip(), keyword_list(x.get("keywords")), bool(x.get("word", False)),
+                         "done" if x.get("status") == "done" else "active")
+        pr["created"] = str(x.get("created") or pr["created"])
+        pr["done"] = str(x.get("done") or "")
+        if pr["keywords"] and not any(q["name"] == pr["name"] for q in projects):
+            projects.append(pr)
+        else:
+            notes.append(f"이름이 겹치거나 키워드가 없는 프로젝트 '{pr['name']}'을 건너뛰었어요.")
+    data["projects"] = projects
     data["dirs"] = bool(raw.get("dirs", True))
     c = raw.get("cleanup") if isinstance(raw.get("cleanup"), dict) else {}
     try:
@@ -82,10 +110,16 @@ def migrate(raw):
             continue
         date = r.get("date", "N")
         action = r.get("action", "move")
+        if action not in ACTIONS or (action == "group" and name != FALLBACK):
+            action = "move"
+        try:
+            window = max(1, int(r.get("window", 14)))
+        except (TypeError, ValueError):
+            window = 14
         rule = new_rule(name, keyword_list(r.get("keywords")),
                         ext_list(r.get("exts", r.get("extensions"))),
                         str(r.get("dest") or ""), date if date in DATE_LABELS else "N",
-                        action if action in ACTIONS else "move", bool(r.get("word", False)))
+                        action, bool(r.get("word", False)), window)
         if name == FALLBACK:
             fallback = fallback or rule
         elif any(x["name"] == name for x in rules):
@@ -96,7 +130,7 @@ def migrate(raw):
             rules.append(rule)
     if fallback:
         fallback.update(keywords=[], exts=[], word=False)
-    rules.append(fallback or new_rule(FALLBACK, date="Y"))
+    rules.append(fallback or new_rule(FALLBACK, action="group"))
     data["rules"] = rules
     return data, notes
 
@@ -237,6 +271,24 @@ def shadowed(rules):
     return out
 
 
+PROJECT_DIR = "project"
+ARCHIVE_DIR = os.path.join("archive", "project")
+
+
+def project_dest(p):
+    return os.path.join(PROJECT_DIR if p["status"] == "active" else ARCHIVE_DIR, p["name"])
+
+
+def project_rules(data, include_done=False):
+    """프로젝트를 규칙 모양으로. 규칙보다 먼저 본다."""
+    return [dict(new_rule(p["name"], p["keywords"], dest=project_dest(p), word=p["word"]), project=True)
+            for p in data.get("projects", []) if p["status"] == "active" or include_done]
+
+
+def rule_label(r):
+    return ("프로젝트: " if r.get("project") else "규칙: ") + r["name"]
+
+
 def norm(p):
     return os.path.normcase(os.path.abspath(p))
 
@@ -258,7 +310,7 @@ def check_settings(data):
             if inside(a, b) or inside(b, a):
                 return f"원본 폴더끼리 서로 안에 있으면 안 돼요:\n{a}\n{b}"
     dst = data["dst"].strip()
-    movers = [r for r in data["rules"] if r["action"] == "move"]
+    movers = [r for r in project_rules(data) + data["rules"] if r["action"] in ("move", "group")]
     if any(not os.path.isabs(r["dest"]) for r in movers):
         if not dst:
             return "대상 기본폴더를 지정해 주세요. (이동 위치가 비었거나 상대경로인 규칙이 있어요)"
@@ -276,10 +328,12 @@ def check_settings(data):
 
 
 def make_plan(data):
-    """([{rule, path, folder, keep}], [문제])"""
-    today = datetime.date.today()
-    compiled = compile_rules(data["rules"])
-    plan, problems = [], []
+    """([{rule, hit, path, folder, keep}], [문제])
+    프로젝트(진행 중) → 규칙 → 미분류. 미분류가 '묶기'면 이름+시기로 묶어 tasks/연-월."""
+    cutoff = datetime.date.today() - datetime.timedelta(days=data.get("min_age", 0))
+    fallback = data["rules"][-1]
+    compiled = compile_rules(project_rules(data) + data["rules"][:-1])
+    plan, problems, pending = [], [], []
     for src in data["sources"]:
         try:
             entries = sorted(os.scandir(src), key=lambda x: x.name.lower())
@@ -297,14 +351,20 @@ def make_plan(data):
             except OSError as err:
                 problems.append(f"{e.path}: {err}")
                 continue
-            if data["skip_today"] and mtime.date() == today:
+            if data.get("min_age", 0) and mtime.date() > cutoff:
                 continue
-            r = match_rule(compiled, e.name, is_dir)
-            if not r:
+            r = match_rule(compiled, e.name, is_dir) or fallback
+            if r["action"] == "group":
+                d, _ = detect_date(e.name, [], mtime, is_dir)
+                pending.append({"path": e.path, "name": e.name, "date": d})
                 continue
             keep = r["action"] == "keep"
-            plan.append({"rule": r["name"], "path": e.path, "keep": keep,
-                         "folder": "" if keep else target_folder(r, data["dst"], mtime)})
+            plan.append({"rule": rule_label(r) if r.get("project") else r["name"], "hit": r["name"], "path": e.path,
+                         "keep": keep, "folder": "" if keep else target_folder(r, data["dst"], mtime)})
+    if pending:
+        for label, kind, folder, run in group_runs(pending, data["dst"], datetime.timedelta(days=fallback["window"])):
+            for it in run:
+                plan.append({"rule": label, "hit": FALLBACK, "path": it["path"], "keep": False, "folder": it["folder"]})
     return plan, problems
 
 
@@ -361,6 +421,54 @@ def run_dir():
     return os.path.join(LOGDIR, "runs")
 
 
+def lock_path():
+    return os.path.join(LOGDIR, "실행중.lock")
+
+
+def acquire_lock():
+    """앱 실행과 자동 실행이 겹치지 않게 한다. 한 시간 넘은 잠금은 남은 찌꺼기로 본다."""
+    os.makedirs(LOGDIR, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(lock_path(), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {datetime.datetime.now():%Y-%m-%d %H:%M:%S}".encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                if datetime.datetime.now().timestamp() - os.path.getmtime(lock_path()) > 3600:
+                    os.remove(lock_path())
+                    continue
+            except OSError:
+                pass
+            return False
+    return False
+
+
+def release_lock():
+    try:
+        os.remove(lock_path())
+    except OSError:
+        pass
+
+
+def locked(job):
+    """job을 잠금 안에서 실행. 이미 다른 실행 중이면 아무것도 하지 않는다."""
+    def wrapper(*a, **k):
+        try:
+            got = acquire_lock()
+        except OSError as e:
+            return [], "", f"잠금 파일을 만들지 못했어요: {e}"
+        if not got:
+            return [], "", "다른 정리 작업이 실행 중이라 멈췄어요. 잠시 뒤 다시 해 주세요."
+        try:
+            return job(*a, **k)
+        finally:
+            release_lock()
+    return wrapper
+
+
+@locked
 def execute(plan, report=lambda row: None):
     """[(규칙명, 원본, 폴더)]를 옮긴다. 옮긴 내역은 되돌리기용 기록에 한 줄씩 남긴다.
     (결과 목록, 로그 경로, 로그 오류)"""
@@ -414,6 +522,7 @@ def read_run(path):
         return [json.loads(line) for line in f if line.strip()]
 
 
+@locked
 def undo(path, report=lambda row: None):
     """실행 기록 하나를 되돌린다. (결과 목록, 로그 경로, 로그 오류)"""
     items = read_run(path)
@@ -620,11 +729,12 @@ def find_duplicates(loose, bundles, cache, report=lambda text: None):
     return out
 
 
-def build_cleanup(rules, cfg, loose, bundles, dups):
+def build_cleanup(rules, cfg, loose, bundles, dups, projects=()):
     """미리보기용 묶음 목록. 각 묶음: {label, kind, folder, items}
     kind: dup, txt, rule, keep, bundle, group, single"""
     output, window = cfg["output"], datetime.timedelta(days=cfg["window"])
-    compiled = compile_rules([r for r in rules if r["name"] != FALLBACK])
+    compiled = compile_rules(project_rules({"projects": list(projects)}, include_done=True)
+                             + [r for r in rules if r["name"] != FALLBACK])
     groups, order = {}, []
 
     def add(label, kind, folder, item):
@@ -653,7 +763,7 @@ def build_cleanup(rules, cfg, loose, bundles, dups):
             add(f"그대로 둠: {r['name']}", "keep", "", it)
         elif r:
             it["folder"] = target_folder(r, output, it["date"])
-            add(f"규칙: {r['name']}", "rule", rule_base(r, output), it)
+            add(rule_label(r), "rule", rule_base(r, output), it)
         else:
             pending.append(it)
 
@@ -667,20 +777,33 @@ def build_cleanup(rules, cfg, loose, bundles, dups):
             add(f"그대로 둠: {r['name']}", "keep", "", it)
         elif r:
             it["folder"] = target_folder(r, output, d)
-            add(f"규칙: {r['name']}", "rule", rule_base(r, output), it)
+            add(rule_label(r), "rule", rule_base(r, output), it)
         else:
             it["folder"] = os.path.join(output, "tasks", f"{d:%Y-%m}")
             add(f"기존 폴더 → tasks/{d:%Y-%m}", "bundle", it["folder"], it)
 
+    for label, kind, folder, run in group_runs(pending, output, window):
+        for it in run:
+            add(label, kind, folder, it)
+
+    rank = {"dup": 0, "txt": 1, "rule": 2, "keep": 3, "bundle": 4, "group": 5, "single": 6}
+    out = [groups[k] for k in order]
+    out.sort(key=lambda g: (rank[g["kind"]], not g["label"].startswith("프로젝트"),
+                            g["label"] if g["kind"] in ("rule", "keep") else ""))
+    return out
+
+
+def group_runs(pending, output, window):
+    """이름이 비슷하고 기간 안에 만든 것끼리 묶는다. [(label, kind, folder, items)]
+    kind: group(묶음 폴더) 또는 single(낱개). 각 항목의 folder를 채운다."""
     # 이름이 다른 이름으로 시작하면(4글자 이상) 같은 키로 본다: 방화벽정책검토_재검토 → 방화벽정책검토
-    keys = {it["path"]: group_key(it["name"]) for it in pending}
+    keys = {id(it): group_key(it["name"]) for it in pending}
     roots = {}
     for k in sorted({k for k in keys.values() if k}, key=len):
         roots[k] = next((r for r in roots.values() if len(r) >= 4 and k.startswith(r)), k)
     by_key = {}
     for it in pending:
-        k = keys[it["path"]]
-        by_key.setdefault(roots.get(k), []).append(it)
+        by_key.setdefault(roots.get(keys[id(it)]), []).append(it)
     task_groups, singles = [], []
     for key, items in by_key.items():
         items.sort(key=lambda it: it["date"])
@@ -694,9 +817,8 @@ def build_cleanup(rules, cfg, loose, bundles, dups):
         runs.append(cur)
         for run in runs:
             (task_groups if key and len(run) > 1 else singles).append(run)
-    task_groups.sort(key=lambda run: run[0]["date"])
-    used = set()
-    for run in task_groups:
+    out, used = [], set()
+    for run in sorted(task_groups, key=lambda run: run[0]["date"]):
         month = f"{run[0]['date']:%Y-%m}"
         name = display_name(run[0]["name"])
         base, n = name, 2
@@ -706,16 +828,16 @@ def build_cleanup(rules, cfg, loose, bundles, dups):
         folder = os.path.join(output, "tasks", month, name)
         for it in run:
             it["folder"] = folder
-            add(f"tasks/{month}/{name}", "group", folder, it)
-    for run in sorted(singles, key=lambda run: run[0]["date"]):
+        out.append((f"tasks/{month}/{name}", "group", folder, run))
+    by_month = {}
+    for run in singles:
         for it in run:
-            month = f"{it['date']:%Y-%m}"
-            it["folder"] = os.path.join(output, "tasks", month)
-            add(f"tasks/{month} (낱개)", "single", it["folder"], it)
-
-    rank = {"dup": 0, "txt": 1, "rule": 2, "keep": 3, "bundle": 4, "group": 5, "single": 6}
-    out = [groups[k] for k in order]
-    out.sort(key=lambda g: (rank[g["kind"]], g["label"] if g["kind"] in ("rule", "keep") else ""))
+            by_month.setdefault(f"{it['date']:%Y-%m}", []).append(it)
+    for month in sorted(by_month):
+        folder = os.path.join(output, "tasks", month)
+        for it in by_month[month]:
+            it["folder"] = folder
+        out.append((f"tasks/{month} (낱개)", "single", folder, by_month[month]))
     return out
 
 
@@ -777,6 +899,69 @@ def execute_cleanup(groups, output, report=lambda row: None):
     return results, log, log_err
 
 
+# ---------- 자동 실행 ----------
+TASK_NAME = "FileOrganizer 자동 정리"
+
+
+def auto_command():
+    """작업 스케줄러가 실행할 명령"""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --auto'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    exe = pyw if os.path.exists(pyw) else sys.executable
+    return f'"{exe}" "{os.path.abspath(__file__)}" --auto'
+
+
+def schtasks(*args):
+    """(성공 여부, 출력)"""
+    import subprocess
+    try:
+        r = subprocess.run(["schtasks", *args], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as e:
+        return False, str(e)
+    out = (r.stdout or b"") + (r.stderr or b"")
+    for enc in ("utf-8", "cp949"):
+        try:
+            text = out.decode(enc)
+            break
+        except UnicodeDecodeError:
+            text = out.decode("utf-8", "replace")
+    return r.returncode == 0, text.strip()
+
+
+def schedule_args(time):
+    return ["/Create", "/F", "/TN", TASK_NAME, "/TR", auto_command(), "/SC", "DAILY", "/ST", time]
+
+
+def auto_run():
+    """창 없이 한 번 정리한다 (작업 스케줄러용). 결과는 로그에 남는다."""
+    data, notice = load_settings()
+    err = check_settings(data)
+    if notice or err:
+        log = Log("자동 실행")
+        for line in filter(None, (notice, err)):
+            log.write(line.replace("\n", " "))
+        log.close()
+        if err:
+            return 1
+    plan, problems = make_plan(data)
+    todo = [(it["rule"], it["path"], it["folder"]) for it in plan if not it["keep"]]
+    if problems:
+        log = Log("자동 실행 - 읽지 못한 항목")
+        for line in problems:
+            log.write(line)
+        log.close()
+    if todo:
+        results, log, log_err = execute(todo)
+        if log_err and not results:
+            log = Log("자동 실행")
+            log.write(log_err)
+            log.close()
+            return 1
+    return 0
+
+
 # ---------- 화면 ----------
 class App:
     def __init__(self, root):
@@ -794,7 +979,9 @@ class App:
         self.q = queue.Queue()
 
         self.dst = tk.StringVar(value=self.data["dst"])
-        self.skip_today = tk.BooleanVar(value=self.data["skip_today"])
+        self.min_age = tk.StringVar(value=str(self.data["min_age"]))
+        self.auto_time = tk.StringVar(value=self.data["auto"]["time"])
+        self.f_window = tk.StringVar(value="14")
         self.dirs = tk.BooleanVar(value=self.data["dirs"])
         self.f_name, self.f_ext, self.f_dest = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.f_date = tk.StringVar(value="N")
@@ -805,9 +992,10 @@ class App:
         self.refresh_sources()
         self.refresh(0)
         self.update_undo()
-        for v in (self.dst, self.skip_today, self.dirs):
+        self.update_auto_state()
+        for v in (self.dst, self.min_age, self.dirs, self.auto_time):
             v.trace_add("write", lambda *_: self.save())
-        for v in (self.f_name, self.f_ext, self.f_dest, self.f_date, self.f_action, self.f_word):
+        for v in (self.f_name, self.f_ext, self.f_dest, self.f_date, self.f_action, self.f_word, self.f_window):
             v.trace_add("write", lambda *_: self.on_form_change())
         self.dst.trace_add("write", lambda *_: (self.refresh(self.sel), self.update_example()))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -819,6 +1007,8 @@ class App:
         nb.pack(fill="both", expand=True)
         page = ttk.Frame(nb)
         nb.add(page, text="일상 정리")
+        ppage = ttk.Frame(nb)
+        nb.add(ppage, text="프로젝트")
         cpage = ttk.Frame(nb)
         nb.add(cpage, text="대청소 (한 번에 정리)")
         top = ttk.Frame(page, padding=8)
@@ -837,7 +1027,18 @@ class App:
         opt = ttk.Frame(top)
         opt.grid(row=2, column=1, sticky="w")
         ttk.Checkbutton(opt, text="폴더도 이동", variable=self.dirs).pack(side="left")
-        ttk.Checkbutton(opt, text="오늘 수정한 파일 제외", variable=self.skip_today).pack(side="left", padx=12)
+        ttk.Spinbox(opt, from_=0, to=365, width=4, textvariable=self.min_age).pack(side="left", padx=(16, 4))
+        ttk.Label(opt, text="일 넘게 손대지 않은 파일만 (0이면 전부 · 수정일 기준)").pack(side="left")
+        auto = ttk.Frame(top)
+        auto.grid(row=3, column=1, sticky="w", pady=(4, 0))
+        ttk.Label(auto, text="자동 정리: 매일").pack(side="left")
+        ttk.Entry(auto, textvariable=self.auto_time, width=6).pack(side="left", padx=4)
+        self.b_auto_on = ttk.Button(auto, text="등록", command=self.auto_on)
+        self.b_auto_on.pack(side="left")
+        self.b_auto_off = ttk.Button(auto, text="해제", command=self.auto_off)
+        self.b_auto_off.pack(side="left", padx=4)
+        self.auto_state = ttk.Label(auto, foreground="gray")
+        self.auto_state.pack(side="left", padx=4)
 
         paned = ttk.PanedWindow(page, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=8)
@@ -870,7 +1071,12 @@ class App:
         af = ttk.Frame(form)
         af.grid(row=1, column=1, columnspan=2, sticky="w", pady=2)
         ttk.Radiobutton(af, text="이동", value="move", variable=self.f_action).pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(af, text="그대로 두기 (원본에 남김)", value="keep", variable=self.f_action).pack(side="left")
+        ttk.Radiobutton(af, text="그대로 두기", value="keep", variable=self.f_action).pack(side="left", padx=(0, 10))
+        self.r_group = ttk.Radiobutton(af, text="이름+시기로 묶기", value="group", variable=self.f_action)
+        self.r_group.pack(side="left")
+        self.e_window = ttk.Spinbox(af, from_=1, to=180, width=4, textvariable=self.f_window)
+        self.e_window.pack(side="left", padx=(8, 2))
+        ttk.Label(af, text="일").pack(side="left")
 
         ttk.Label(form, text="키워드").grid(row=2, column=0, sticky="nw", pady=2)
         kwf = ttk.Frame(form)
@@ -956,6 +1162,7 @@ class App:
         self.result.bind("<space>", lambda e: self.toggle(self.result.selection()))
         ttk.Label(page, text="✓ 칸을 누르거나 줄을 고르고 스페이스를 누르면 실행에서 빼거나 넣을 수 있어요",
                   foreground="gray", padding=(8, 0, 8, 6)).pack(anchor="w")
+        self.projects = ProjectTab(self, ppage)
         self.cleanup = CleanupTab(self, cpage)
 
     def pick(self, var):
@@ -993,7 +1200,14 @@ class App:
         return self.data["rules"]
 
     def save(self):
-        self.data.update(dst=self.dst.get().strip(), skip_today=self.skip_today.get(), dirs=self.dirs.get())
+        try:
+            min_age = max(0, int(self.min_age.get()))
+        except ValueError:
+            min_age = self.data["min_age"]
+        t = self.auto_time.get().strip()
+        if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t):
+            self.data["auto"]["time"] = t
+        self.data.update(dst=self.dst.get().strip(), min_age=min_age, dirs=self.dirs.get())
         try:
             save_settings(self.data)
         except Exception as e:
@@ -1025,6 +1239,9 @@ class App:
                 cond = "[단어] " + cond
         if r["action"] == "keep":
             where = "(그대로 두기)"
+        elif r["action"] == "group":
+            dst = self.dst.get().strip()
+            where = (os.path.join(dst, "tasks") if dst else "tasks") + f"  [이름+시기로 묶기 · {r['window']}일]"
         else:
             dst = self.dst.get().strip()
             where = rule_base(r, dst) if (os.path.isabs(r["dest"]) or dst) else "(대상 기본폴더 없음)"
@@ -1088,6 +1305,8 @@ class App:
         self.f_dest.set(r["dest"])
         self.f_date.set(r["date"])
         self.f_action.set(r["action"])
+        self.f_window.set(str(r.get("window", 14)))
+        self.r_group.config(state="normal" if fb else "disabled")
         self.loading = False
         self.set_dirty(False)
         if fb:
@@ -1123,20 +1342,33 @@ class App:
                         self.f_dest.get().strip().replace("\\", "/"),
                         self.f_date.get() or "N",
                         self.f_action.get() or "move",
-                        self.f_word.get())
+                        self.f_word.get(),
+                        self.window_value())
+
+    def window_value(self):
+        try:
+            return max(1, int(self.f_window.get()))
+        except ValueError:
+            return 14
 
     def update_example(self):
         r = self.form_rule()
         keep = r["action"] == "keep"
-        state = "disabled" if keep else "normal"
+        group = r["action"] == "group"
+        state = "disabled" if keep or group else "normal"
         for w in [self.e_dest, self.b_dest] + self.r_date:
             w.config(state=state)
+        self.e_window.config(state="normal" if group else "disabled")
         dst = self.dst.get().strip()
         name = r["name"] or "규칙명"
         self.dest_hint.config(text=(f"비우면 {os.path.join(dst, name)}" if dst else "비우면 대상 기본폴더/규칙명")
                               + " · 상대경로는 대상 기본폴더 아래")
         if keep:
             self.example.config(text="맞는 파일은 원본 폴더에 그대로 둬요. (아래 규칙으로도 넘어가지 않음)")
+        elif group:
+            base = os.path.join(dst or "대상 기본폴더", "tasks", f"{datetime.date.today():%Y-%m}")
+            self.example.config(text=f"{os.path.join(base, '묶음이름', '파일명.pdf')}\n"
+                                     f"이름이 비슷하고 {r['window']}일 안에 만든 파일끼리 묶고, 혼자면 {base}에 바로 넣어요.")
         elif not os.path.isabs(r["dest"]) and not dst:
             self.example.config(text="대상 기본폴더를 먼저 지정하세요.")
         else:
@@ -1155,6 +1387,8 @@ class App:
                 return "같은 이름의 규칙이 있어요."
             if not r["keywords"] and not r["exts"]:
                 return "키워드나 확장자 중 하나는 입력해 주세요."
+        if r["action"] == "group" and not fb:
+            return "이름+시기로 묶기는 미분류에서만 쓸 수 있어요."
         if r["action"] == "move":
             return dest_error(r["dest"])
         return None
@@ -1263,7 +1497,7 @@ class App:
         self.plan = plan
         self.hits = {}
         for it in plan:
-            self.hits[it["rule"]] = self.hits.get(it["rule"], 0) + 1
+            self.hits[it["hit"]] = self.hits.get(it["hit"], 0) + 1
         self.refresh(self.sel if self.sel is not None and self.sel >= 0 else None)
         self.result.delete(*self.result.get_children())
         for i, it in enumerate(plan):
@@ -1388,8 +1622,11 @@ class App:
                 elif msg[0] == "done":
                     _, results, log, log_err = msg
                     ok = sum(1 for r in results if r[3] in ("완료", "되돌림"))
-                    text = f"완료 {ok} / 전체 {len(results)}"
-                    text += f" · 로그 기록 실패: {log_err}" if log_err else f" · 로그 {log}"
+                    if not log:
+                        text = log_err
+                    else:
+                        text = f"완료 {ok} / 전체 {len(results)}"
+                        text += f" · 로그 기록 실패: {log_err}" if log_err else f" · 로그 {log}"
                     self.sink.set_status(text)
                     self.set_busy(False)
                     self.sink.finished()
@@ -1414,6 +1651,42 @@ class App:
         self.b_undo.config(state=state)
         self.cleanup.b_undo.config(state=state)
 
+    # ---------- 자동 정리 등록 ----------
+    def update_auto_state(self):
+        if not sys.platform.startswith("win"):
+            self.auto_state.config(text="(Windows에서만 쓸 수 있어요)")
+            for w in (self.b_auto_on, self.b_auto_off):
+                w.config(state="disabled")
+            return
+        ok, _ = schtasks("/Query", "/TN", TASK_NAME)
+        self.auto_state.config(text="등록됨 · 결과는 로그 폴더에" if ok else "등록 안 됨")
+
+    def auto_on(self):
+        self.save()
+        t = self.auto_time.get().strip()
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t):
+            messagebox.showwarning("자동 정리", "시각은 12:30처럼 적어 주세요.")
+            return
+        err = check_settings(self.data)
+        if err:
+            messagebox.showwarning("자동 정리", err)
+            return
+        if self.data["min_age"] == 0 and not messagebox.askyesno(
+                "자동 정리", "'며칠 넘게 손대지 않은 파일만'이 0이라 작업 중인 파일도 옮겨져요. 그래도 등록할까요?"):
+            return
+        ok, out = schtasks(*schedule_args(t))
+        if ok:
+            messagebox.showinfo("자동 정리", f"매일 {t}에 자동으로 정리해요.\nPC가 꺼져 있던 날은 건너뛰어요.")
+        else:
+            messagebox.showerror("자동 정리", f"작업 스케줄러에 등록하지 못했어요.\n{out}")
+        self.update_auto_state()
+
+    def auto_off(self):
+        ok, out = schtasks("/Delete", "/F", "/TN", TASK_NAME)
+        if not ok:
+            messagebox.showerror("자동 정리", f"해제하지 못했어요.\n{out}")
+        self.update_auto_state()
+
     def open_logs(self):
         os.makedirs(LOGDIR, exist_ok=True)
         if sys.platform.startswith("win"):
@@ -1427,6 +1700,297 @@ class App:
         if not self.confirm_leave():
             return
         self.root.destroy()
+
+
+def tree_stats(folder):
+    """(파일 수, 마지막 수정일 또는 None)"""
+    n, last = 0, None
+    for p in walk_files(folder):
+        n += 1
+        try:
+            t = os.path.getmtime(p)
+        except OSError:
+            continue
+        last = t if last is None else max(last, t)
+    return n, (datetime.datetime.fromtimestamp(last) if last else None)
+
+
+class ProjectTab:
+    """프로젝트 등록·수정·삭제, 진행 중/완료. 진행 중인 프로젝트 파일은 대상 기본폴더/project/이름으로 모인다."""
+
+    def __init__(self, app, parent):
+        self.app = app
+        self.sel = None   # 편집 중인 번호, -1은 새 프로젝트
+        self.dirty = False
+        self.loading = False
+        self.f_name = tk.StringVar()
+        self.f_word = tk.BooleanVar(value=False)
+        self.build(parent)
+        for v in (self.f_name, self.f_word):
+            v.trace_add("write", lambda *_: self.on_change())
+        self.refresh()
+        self.load(0 if self.projects else -1)
+
+    @property
+    def projects(self):
+        return self.app.data["projects"]
+
+    def build(self, page):
+        ttk.Label(page, foreground="gray", padding=(8, 8, 8, 0), justify="left", text=(
+            "진행 중인 프로젝트는 일상 정리에서 규칙보다 먼저 봐요. 키워드가 들어간 파일은 대상 기본폴더/project/이름 으로 모여요.\n"
+            "완료하면 폴더를 archive/project/이름 으로 옮기고, 그 뒤로는 파일을 모으지 않아요. "
+            "대청소에서는 완료한 프로젝트도 봐서 지난 파일을 archive로 보내요.")).pack(anchor="w")
+        paned = ttk.PanedWindow(page, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=8, pady=8)
+
+        left = ttk.LabelFrame(paned, text="프로젝트", padding=6)
+        cols = ("이름", "상태", "키워드", "파일 수", "마지막 파일", "위치")
+        self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
+        for c, w in zip(cols, (140, 60, 200, 60, 90, 260)):
+            self.tree.heading(c, text=c)
+            self.tree.column(c, width=w, anchor="center" if c in ("상태", "파일 수", "마지막 파일") else "w")
+        self.tree.tag_configure("done", foreground="gray")
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        lb = ttk.Frame(left)
+        lb.pack(fill="x", pady=(6, 0))
+        ttk.Button(lb, text="새 프로젝트", command=self.new).pack(side="left")
+        self.b_done = ttk.Button(lb, text="완료 처리", command=self.complete)
+        self.b_done.pack(side="left", padx=(8, 0))
+        self.b_reopen = ttk.Button(lb, text="다시 진행", command=self.reopen)
+        self.b_reopen.pack(side="left", padx=4)
+        ttk.Button(lb, text="폴더 열기", command=self.open_folder).pack(side="left")
+        ttk.Button(lb, text="새로 고침", command=self.refresh).pack(side="left", padx=4)
+        ttk.Button(lb, text="삭제", command=self.delete).pack(side="right")
+        paned.add(left, weight=3)
+
+        form = ttk.LabelFrame(paned, text="프로젝트 편집", padding=8)
+        self.form = form
+        ttk.Label(form, text="이름").grid(row=0, column=0, sticky="w")
+        ttk.Entry(form, textvariable=self.f_name).grid(row=0, column=1, sticky="we", pady=2)
+        ttk.Label(form, text="키워드").grid(row=1, column=0, sticky="nw", pady=2)
+        kwf = ttk.Frame(form)
+        kwf.grid(row=1, column=1, sticky="nsew", pady=2)
+        self.t_kw = tk.Text(kwf, height=8, width=30, wrap="none", undo=True)
+        ks = ttk.Scrollbar(kwf, command=self.t_kw.yview)
+        self.t_kw.configure(yscrollcommand=ks.set)
+        self.t_kw.pack(side="left", fill="both", expand=True)
+        ks.pack(side="left", fill="y")
+        self.t_kw.bind("<<Modified>>", self.on_kw_modified)
+        ttk.Label(form, foreground="gray", text="한 줄에 하나 · 파일명에 하나만 들어 있어도 이 프로젝트로 모아요\n"
+                                                "예: 업그레이드, upgrade, 장비명, 고객사명").grid(row=2, column=1, sticky="w")
+        ttk.Checkbutton(form, text="영문·숫자는 단어 단위로만", variable=self.f_word).grid(row=3, column=1, sticky="w", pady=(4, 0))
+        self.where = ttk.Label(form, foreground="gray", wraplength=340, justify="left")
+        self.where.grid(row=4, column=1, sticky="w", pady=(6, 0))
+        fb = ttk.Frame(form)
+        fb.grid(row=5, column=0, columnspan=2, sticky="we", pady=(10, 0))
+        self.b_apply = ttk.Button(fb, text="적용", command=self.apply)
+        self.b_apply.pack(side="right")
+        self.b_cancel = ttk.Button(fb, text="취소", command=self.cancel)
+        self.b_cancel.pack(side="right", padx=4)
+        self.msg = ttk.Label(fb, foreground="#c0392b", wraplength=260, justify="left")
+        self.msg.pack(side="left", fill="x", expand=True)
+        form.columnconfigure(1, weight=1)
+        form.rowconfigure(1, weight=1)
+        paned.add(form, weight=2)
+
+    # ---------- 목록 ----------
+    def folder(self, p):
+        dst = self.app.dst.get().strip()
+        return os.path.join(dst, project_dest(p)) if dst else ""
+
+    def refresh(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, p in enumerate(self.projects):
+            folder = self.folder(p)
+            n, last = tree_stats(folder) if folder and os.path.isdir(folder) else (0, None)
+            kws = ", ".join(p["keywords"][:4]) + (f" 외 {len(p['keywords']) - 4}개" if len(p["keywords"]) > 4 else "")
+            self.tree.insert("", "end", iid=str(i), tags=("done",) if p["status"] == "done" else (), values=(
+                p["name"], "진행 중" if p["status"] == "active" else "완료", kws, n,
+                f"{last:%Y-%m-%d}" if last else "-", folder or "(대상 기본폴더 없음)"))
+        if self.sel is not None and 0 <= self.sel < len(self.projects):
+            self.tree.selection_set(str(self.sel))
+        self.update_buttons()
+
+    def update_buttons(self):
+        p = self.projects[self.sel] if self.sel is not None and self.sel >= 0 else None
+        self.b_done.config(state="normal" if p and p["status"] == "active" else "disabled")
+        self.b_reopen.config(state="normal" if p and p["status"] == "done" else "disabled")
+
+    def on_select(self, _):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        i = int(sel[0])
+        if i == self.sel:
+            return
+        if not self.confirm_leave():
+            if self.sel is not None and self.sel >= 0:
+                self.tree.selection_set(str(self.sel))
+            else:
+                self.tree.selection_remove(self.tree.selection())
+            return
+        self.tree.selection_set(str(i))
+        self.load(i)
+
+    # ---------- 편집 ----------
+    def load(self, i):
+        self.loading = True
+        p = self.projects[i] if i >= 0 else new_project()
+        self.sel = i
+        self.form.config(text="새 프로젝트" if i < 0 else f"프로젝트 편집 — {p['name']}")
+        self.f_name.set(p["name"])
+        self.t_kw.delete("1.0", "end")
+        self.t_kw.insert("1.0", "\n".join(p["keywords"]))
+        self.t_kw.edit_reset()
+        self.t_kw.edit_modified(False)
+        self.f_word.set(p["word"])
+        self.loading = False
+        self.set_dirty(False)
+        self.msg.config(text="")
+        if i >= 0:
+            extra = f" · 완료 {p['done']}" if p["status"] == "done" else ""
+            self.where.config(text=f"위치: {self.folder(p) or '(대상 기본폴더를 먼저 지정하세요)'}\n등록 {p['created']}{extra}")
+        else:
+            self.where.config(text="적용하면 진행 중인 프로젝트로 등록돼요.")
+        self.update_buttons()
+
+    def on_kw_modified(self, _):
+        if self.t_kw.edit_modified():
+            self.t_kw.edit_modified(False)
+            self.on_change()
+
+    def on_change(self):
+        if not self.loading:
+            self.set_dirty(True)
+
+    def set_dirty(self, d):
+        self.dirty = d and self.sel is not None
+        state = "normal" if self.dirty or self.sel == -1 else "disabled"
+        self.b_apply.config(state=state)
+        self.b_cancel.config(state=state)
+
+    def confirm_leave(self):
+        if not self.dirty:
+            return True
+        name = self.f_name.get().strip() or "새 프로젝트"
+        ans = messagebox.askyesnocancel("변경 내용", f"'{name}' 프로젝트의 변경 내용을 적용할까요?")
+        if ans is None:
+            return False
+        if ans:
+            return self.apply()
+        self.set_dirty(False)
+        return True
+
+    def apply(self):
+        if self.sel is None:
+            return False
+        name = self.f_name.get().strip()
+        kws = keyword_list(self.t_kw.get("1.0", "end").splitlines())
+        err = name_error(name)
+        if err:
+            self.msg.config(text=err.replace("규칙명", "프로젝트 이름"))
+            return False
+        if any(j != self.sel and p["name"].lower() == name.lower() for j, p in enumerate(self.projects)):
+            self.msg.config(text="같은 이름의 프로젝트가 있어요.")
+            return False
+        if not kws:
+            self.msg.config(text="키워드를 하나 이상 입력해 주세요.")
+            return False
+        if self.sel < 0:
+            self.projects.append(new_project(name, kws, self.f_word.get()))
+            i = len(self.projects) - 1
+        else:
+            i = self.sel
+            p = self.projects[i]
+            if p["name"] != name and not self.move_folder(p, dict(p, name=name)):
+                return False
+            p.update(name=name, keywords=kws, word=self.f_word.get())
+        self.app.save()
+        self.sel = i
+        self.refresh()
+        self.load(i)
+        self.msg.config(text="적용했어요.")
+        return True
+
+    def cancel(self):
+        if self.sel is not None:
+            self.load(self.sel if self.sel >= 0 else (0 if self.projects else -1))
+
+    def new(self):
+        if not self.confirm_leave():
+            return
+        self.tree.selection_remove(self.tree.selection())
+        self.load(-1)
+
+    def delete(self):
+        if self.sel is None or self.sel < 0:
+            return
+        p = self.projects[self.sel]
+        if not messagebox.askyesno("삭제", f"'{p['name']}' 프로젝트 등록을 지울까요?\n폴더와 파일은 그대로 남아요."):
+            return
+        del self.projects[self.sel]
+        self.app.save()
+        self.sel = None
+        self.dirty = False
+        self.refresh()
+        self.load(0 if self.projects else -1)
+
+    # ---------- 완료 / 다시 진행 ----------
+    def move_folder(self, old, new):
+        """프로젝트 폴더를 옮긴다 (완료, 다시 진행, 이름 바꾸기). 성공하면 True"""
+        if self.app.busy:
+            messagebox.showinfo("프로젝트", "정리 작업이 끝난 뒤 다시 해 주세요.")
+            return False
+        src, dst = self.folder(old), self.folder(new)
+        if not src or not os.path.isdir(src):
+            return True  # 아직 폴더가 없으면 옮길 것도 없다
+        if os.path.exists(dst):
+            messagebox.showwarning("프로젝트", f"옮길 자리에 이미 폴더가 있어요:\n{dst}")
+            return False
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(src, dst)
+        except Exception as e:
+            messagebox.showerror("프로젝트", f"폴더를 옮기지 못했어요.\n{e}")
+            return False
+        log = Log("프로젝트 폴더 이동")
+        log.write(f"{old['name']}\t{src}\t{dst}")
+        log.close()
+        return True
+
+    def set_status(self, status):
+        if self.sel is None or self.sel < 0 or not self.confirm_leave():
+            return
+        p = self.projects[self.sel]
+        new = dict(p, status=status)
+        verb = "완료 처리" if status == "done" else "다시 진행"
+        if not messagebox.askyesno("프로젝트", f"'{p['name']}'을 {verb}할까요?\n폴더: {self.folder(p) or '-'}\n→ {self.folder(new) or '-'}"):
+            return
+        if not self.move_folder(p, new):
+            return
+        p.update(status=status, done=f"{datetime.date.today():%Y-%m-%d}" if status == "done" else "")
+        self.app.save()
+        self.refresh()
+        self.load(self.sel)
+
+    def complete(self):
+        self.set_status("done")
+
+    def reopen(self):
+        self.set_status("active")
+
+    def open_folder(self):
+        if self.sel is None or self.sel < 0:
+            return
+        folder = self.folder(self.projects[self.sel])
+        if not folder:
+            return
+        os.makedirs(folder, exist_ok=True)
+        if sys.platform.startswith("win"):
+            os.startfile(folder)
+        else:
+            os.system(f'{"open" if sys.platform == "darwin" else "xdg-open"} "{folder}"')
 
 
 class CleanupTab:
@@ -1541,6 +2105,7 @@ class CleanupTab:
             return
         cfg = json.loads(json.dumps(self.cfg))
         rules = json.loads(json.dumps(self.app.rules))
+        projects = json.loads(json.dumps(self.app.data["projects"]))
         self.app.set_busy(True)
         self.tree.delete(*self.tree.get_children())
         self.status.config(text="읽는 중...")
@@ -1551,7 +2116,7 @@ class CleanupTab:
                 loose, bundles, problems = scan_staging(cfg["staging"], set(cfg["explode"]), say)
                 dups = find_duplicates(loose, bundles, self.cache, say)
                 say("묶는 중...")
-                self.q.put(("done", build_cleanup(rules, cfg, loose, bundles, dups), problems))
+                self.q.put(("done", build_cleanup(rules, cfg, loose, bundles, dups, projects), problems))
             except Exception as e:
                 self.q.put(("error", str(e)))
 
@@ -1832,6 +2397,8 @@ class CleanupTab:
 
 
 if __name__ == "__main__":
+    if "--auto" in sys.argv[1:]:
+        sys.exit(auto_run())
     root = tk.Tk()
     App(root)
     root.mainloop()
