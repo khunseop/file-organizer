@@ -1,0 +1,6 @@
+rules.json
+logs/
+build/
+dist/
+*.spec
+__pycache__/
