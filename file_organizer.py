@@ -16,16 +16,6 @@ DEFAULT = {
     "skip_today": False,
     "dirs": True,
     "rules": [
-        {"name": "정책삭제", "keywords": "정책삭제|삭제요청|정책 삭제", "exts": "", "date": "Y"},
-        {"name": "이슈", "keywords": "이슈|장애|issue|incident", "exts": "", "date": "Y"},
-        {"name": "유지보수", "keywords": "유지보수|정기점검|caseopen|case open|case_open|release note|releasenote|release_note|릴리즈노트|패치", "exts": "", "date": "M"},
-        {"name": "월보", "keywords": "월보|월간보고", "exts": "", "date": "N"},
-        {"name": "주간보고", "keywords": "주간보고|주보|weekly", "exts": "", "date": "N"},
-        {"name": "가이드", "keywords": "가이드|guide|매뉴얼|manual|절차서", "exts": "", "date": "N"},
-        {"name": "현황", "keywords": "현황|목록|inventory", "exts": "", "date": "N"},
-        {"name": "방화벽", "keywords": "방화벽|FW|palo|NGF", "exts": "", "date": "N"},
-        {"name": "프록시", "keywords": "프록시|proxy|SWG|skyhigh|menlo", "exts": "", "date": "N"},
-        {"name": "관제장비", "keywords": "관제|TAP|IDS|sandbox|샌드박스", "exts": "", "date": "N"},
         {"name": FALLBACK, "keywords": "", "exts": "", "date": "Y"},
     ],
 }
@@ -40,6 +30,10 @@ def load_settings():
         try:
             with open(RULES_FILE, encoding="utf-8") as f:
                 data = json.load(f)
+            for r in data.get("rules", []):
+                missing = [k for k in ("name", "keywords", "exts", "date") if k not in r]
+                if missing:
+                    raise ValueError(f"규칙에 {', '.join(missing)} 항목이 없어요: {r}")
             return {**DEFAULT, **data}
         except Exception as e:
             messagebox.showerror("오류", f"rules.json을 읽지 못해 기본값으로 시작해요.\n{e}")
