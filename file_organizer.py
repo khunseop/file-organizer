@@ -478,9 +478,9 @@ def run_name(kind):
 
 
 @locked
-def execute(plan, report=lambda row: None, kind="daily", name=None):
+def execute(plan, report=lambda row: None, kind="daily", name=None, stop=None):
     """[(규칙명, 원본, 폴더)]를 옮긴다. 옮긴 내역은 되돌리기용 기록에 한 줄씩 남긴다.
-    (결과 목록, 로그 경로, 로그 오류)"""
+    stop(threading.Event)이 켜지면 그 자리에서 멈춘다. (결과 목록, 로그 경로, 로그 오류)"""
     results = []
     log = Log("실행")
     record = None
@@ -491,6 +491,9 @@ def execute(plan, report=lambda row: None, kind="daily", name=None):
         log.error = log.error or f"되돌리기 기록 실패: {e}"
     try:
         for rule, path, folder in plan:
+            if stop and stop.is_set():
+                log.write("중지함")
+                break
             try:
                 if not os.path.lexists(path):
                     row = (rule, path, folder, "없음 (이미 옮겨졌거나 지워짐)")
@@ -946,7 +949,7 @@ def write_csv(path, header, rows):
         w.writerows(rows)
 
 
-def execute_cleanup(groups, output, report=lambda row: None):
+def execute_cleanup(groups, output, report=lambda row: None, stop=None):
     """체크된 항목을 옮기고 중복·텍스트 목록을 남긴다."""
     todo, info = [], {}
     for g in groups:
@@ -954,7 +957,7 @@ def execute_cleanup(groups, output, report=lambda row: None):
             if it["checked"] and g["kind"] != "keep":
                 todo.append((g["label"], it["path"], it["folder"]))
                 info[it["path"]] = (g["kind"], it)
-    results, log, log_err = execute(todo, report, kind="cleanup")
+    results, log, log_err = execute(todo, report, kind="cleanup", stop=stop)
     dup_rows, txt_rows = [], []
     for label, src, dest, state in results:
         if state != "완료":
@@ -1085,13 +1088,17 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("파일 정리")
-        root.geometry("1150x840")
-        root.minsize(940, 680)
+        # 작은 화면(1366x768 등)에서도 아래쪽 버튼과 결과표가 화면 안에 들어오게
+        w = min(1150, root.winfo_screenwidth() - 40)
+        h = min(840, root.winfo_screenheight() - 90)
+        root.geometry(f"{w}x{h}+{max(0, (root.winfo_screenwidth() - w) // 2)}+0")
+        root.minsize(min(w, 860), min(h, 560))
         self.data, notice = load_settings()
         self.sel = None          # 편집 중인 규칙 번호, -1은 새 규칙
         self.dirty = False
         self.loading = False
         self.busy = False
+        self.stop, self.stoppable = threading.Event(), False  # 중지 버튼
         self.plan = None         # 미리보기 결과. 설정이 바뀌면 None
         self.hits = {}
         self.q = queue.Queue()
@@ -1184,6 +1191,8 @@ class App:
         self.b_preview.pack(side="left")
         self.b_run = ttk.Button(bar, text="실행", command=self.run, style="Accent.TButton")
         self.b_run.pack(side="left", padx=(6, 0))
+        self.b_stop = ttk.Button(bar, text="중지", command=self.request_stop, state="disabled")
+        self.b_stop.pack(side="left", padx=(6, 0))
         self.b_all = ttk.Button(bar, text="모두 선택", command=lambda: self.check_all(True))
         self.b_all.pack(side="left", padx=(24, 0))
         self.b_none = ttk.Button(bar, text="모두 해제", command=lambda: self.check_all(False))
@@ -1199,9 +1208,10 @@ class App:
         res = ttk.Frame(page, padding=(8, 4, 8, 4))
         res.pack(fill="both", expand=True)
         rcols = ("✓", "규칙", "이름", "원본 폴더", "이동 위치", "결과")
+        rheads = {"이동 위치": "이동 위치 (대상 기본폴더 기준)"}
         self.result = ttk.Treeview(res, columns=rcols, show="headings")
         for c, w in zip(rcols, (32, 90, 240, 200, 380, 120)):
-            self.result.heading(c, text=c)
+            self.result.heading(c, text=rheads.get(c, c))
             self.result.column(c, width=w, anchor="center" if c == "✓" else "w", stretch=c != "✓")
         self.result.tag_configure("keep", foreground=MUTED)
         self.result.pack(side="left", fill="both", expand=True)
@@ -1215,15 +1225,18 @@ class App:
         paned = ttk.PanedWindow(rpage, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=8, pady=8)
 
-        left = ttk.LabelFrame(paned, text="규칙 (위에서부터 먼저 적용 · 미분류는 항상 마지막)", padding=6)
+        left = ttk.LabelFrame(paned, text="규칙 (프로젝트 → 위에서부터 규칙 → 미분류 순서로 적용)", padding=6)
         cols = ("순위", "규칙명", "조건", "이동 위치", "건수", "상태")
+        heads = {"이동 위치": "이동 위치 (대상 기본폴더 기준)"}
         self.tree = ttk.Treeview(left, columns=cols, show="headings", height=12, selectmode="browse")
         for c, w in zip(cols, (40, 100, 180, 230, 45, 140)):
-            self.tree.heading(c, text=c)
+            self.tree.heading(c, text=heads.get(c, c))
             self.tree.column(c, width=w, anchor="center" if c in ("순위", "건수") else "w")
         self.tree.tag_configure("warn", foreground=ERROR)
+        self.tree.tag_configure("proj", foreground=HINT)
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<Double-1>", lambda e: self.nb.select(2) if self.tree.identify_row(e.y) == "proj" else None)
         lb = ttk.Frame(left)
         lb.pack(fill="x", pady=(6, 0))
         ttk.Button(lb, text="새 규칙", command=self.new).pack(side="left")
@@ -1352,6 +1365,7 @@ class App:
         except Exception as e:
             self.status.config(text=f"저장 실패: {e}")
         self.invalidate()
+        self.refresh_projects_row()  # 프로젝트 탭에서 바꾼 내용도 규칙 목록 맨 위에 반영
 
     def invalidate(self):
         """설정이 바뀌면 미리보기와 건수는 더 이상 맞지 않는다."""
@@ -1381,16 +1395,18 @@ class App:
             where = "(그대로 두기)"
         elif r["action"] == "group":
             dst = self.dst.get().strip()
-            where = (os.path.join(dst, "tasks") if dst else "tasks") + f"  [이름+시기로 묶기 · {r['window']}일]"
+            where = "tasks" + f"  [이름+시기로 묶기 · {r['window']}일]"
         else:
             dst = self.dst.get().strip()
-            where = rule_base(r, dst) if (os.path.isabs(r["dest"]) or dst) else "(대상 기본폴더 없음)"
+            where = self.short_dest(rule_base(r, dst)) if (os.path.isabs(r["dest"]) or dst) else "(대상 기본폴더 없음)"
             if r["date"] != "N":
                 where += f"  [{DATE_LABELS[r['date']]}]"
         return cond, where
 
     def refresh(self, select=None):
         self.tree.delete(*self.tree.get_children())
+        self.tree.insert("", "end", iid="proj", tags=("proj",))
+        self.refresh_projects_row()
         self.shadow = shadowed(self.rules)
         for i, r in enumerate(self.rules):
             cond, where = self.summary(r)
@@ -1406,11 +1422,24 @@ class App:
             if self.sel is None:
                 self.load_form(select)
 
+    def refresh_projects_row(self):
+        """규칙 목록 맨 위: 규칙보다 먼저 보는 진행 중 프로젝트 (편집은 프로젝트 탭)"""
+        if not self.tree.exists("proj"):
+            return
+        active = [p for p in self.data["projects"] if p["status"] == "active"]
+        names = ", ".join(p["name"] for p in active[:3]) + (f" 외 {len(active) - 3}개" if len(active) > 3 else "")
+        hits = sum(self.hits.get(p["name"], 0) for p in active) if self.hits else ""
+        self.tree.item("proj", values=("—", f"프로젝트 {len(active)}개", names or "(없음 · 더블클릭해 등록)",
+                                       "project/이름", hits, "프로젝트 탭에서 편집"))
+
     def selected(self):
         sel = self.tree.selection()
-        return int(sel[0]) if sel else None
+        return int(sel[0]) if sel and sel[0] != "proj" else None
 
     def on_select(self, _):
+        if self.tree.selection() == ("proj",):
+            self.tree.selection_remove("proj")
+            return
         i = self.selected()
         if i is None or i == self.sel:
             return
@@ -1613,10 +1642,27 @@ class App:
             self.load_form(j)  # 가려짐 안내를 새 순서에 맞춘다
 
     # ---------- 미리보기 ----------
+    def short_dest(self, path):
+        """대상 기본폴더 안이면 그 아래 경로만. 공통 앞부분을 빼야 끝부분이 보인다."""
+        dst = self.dst.get().strip()
+        if dst and path and inside(path, dst):
+            rel = os.path.relpath(path, dst).replace("\\", "/")
+            return "(대상 기본폴더)" if rel == "." else rel
+        return path
+
+    def short_src(self, folder):
+        """원본 폴더 안이면 '바탕화면/하위'처럼 원본 폴더 이름부터"""
+        for s in self.data["sources"]:
+            if inside(folder, s):
+                rel = os.path.relpath(folder, s).replace("\\", "/")
+                name = os.path.basename(s.rstrip("/\\")) or s
+                return name if rel == "." else f"{name}/{rel}"
+        return folder
+
     def plan_row(self, it):
         mark = NOCHECK if it["keep"] else (CHECK if it["checked"] else UNCHECK)
-        return (mark, it["rule"], os.path.basename(it["path"]), os.path.dirname(it["path"]),
-                it["folder"] or "(그대로 둠)", "그대로 둠" if it["keep"] else ("예정" if it["checked"] else "제외"))
+        return (mark, it["rule"], os.path.basename(it["path"]), self.short_src(os.path.dirname(it["path"])),
+                self.short_dest(it["folder"]) or "(그대로 둠)", "그대로 둠" if it["keep"] else ("예정" if it["checked"] else "제외"))
 
     def preview(self):
         if self.busy or not self.confirm_leave():
@@ -1696,7 +1742,7 @@ class App:
             return
         if not messagebox.askyesno("실행", f"{len(todo)}개를 실제로 옮길까요?"):
             return
-        self.start(lambda report: execute(todo, report), len(todo), "옮기는 중")
+        self.start(lambda report: execute(todo, report, stop=self.stop), len(todo), "옮기는 중", stoppable=True)
 
     def undo(self, sink=None):
         """실행 기록을 골라 되돌린다. 기록이 하나면 바로 확인창."""
@@ -1805,7 +1851,8 @@ class App:
         self.invalidate()
         self.result.delete(*self.result.get_children())
         for it in items:
-            self.result.insert("", "end", values=("", kind, os.path.basename(it["src"]), os.path.dirname(it["src"]), it["dest"], "옮김"))
+            self.result.insert("", "end", values=("", kind, os.path.basename(it["src"]), self.short_src(os.path.dirname(it["src"])),
+                                                  self.short_dest(it["dest"]), "옮김"))
         self.status.config(text=f"{kind} {when}에 옮긴 {len(items)}개 · 미리보기를 누르면 다시 계획을 보여줘요")
 
     def dismiss_banner(self):
@@ -1825,7 +1872,8 @@ class App:
 
     def add_row(self, row):
         rule, path, dest, state = row
-        self.result.insert("", "end", values=("", rule, os.path.basename(path), os.path.dirname(path), dest, state))
+        self.result.insert("", "end", values=("", rule, os.path.basename(path), self.short_src(os.path.dirname(path)),
+                                              self.short_dest(dest), state))
         self.result.see(self.result.get_children()[-1])
 
     def set_status(self, text):
@@ -1834,9 +1882,17 @@ class App:
     def finished(self):
         pass
 
-    def start(self, job, total, label, sink=None):
+    def request_stop(self):
+        """지금 하는 분석이나 옮기기를 멈춘다. 이미 옮긴 파일은 실행 기록에 남아 되돌릴 수 있다."""
+        if self.busy and self.stoppable:
+            self.stop.set()
+            for b in (self.b_stop, self.cleanup.b_stop):
+                b.config(state="disabled")
+
+    def start(self, job, total, label, sink=None, stoppable=False):
         self.invalidate()
-        self.set_busy(True)
+        self.stop = threading.Event()
+        self.set_busy(True, stoppable)
         self.sink = sink or self
         self.sink.begin()
         self.total, self.label, self.count = total, label, 0
@@ -1865,6 +1921,9 @@ class App:
                     ok = sum(1 for r in results if r[3] in ("완료", "되돌림"))
                     if not log:
                         text = log_err
+                    elif self.stop.is_set() and len(results) < self.total:
+                        text = f"중지했어요 · 옮긴 {ok}개 / 예정 {self.total}개" + (" (되돌리기로 돌려놓을 수 있어요)" if ok else "")
+                        text += f" · 로그 기록 실패: {log_err}" if log_err else f" · 로그 {log}"
                     else:
                         text = f"완료 {ok} / 전체 {len(results)}"
                         text += f" · 로그 기록 실패: {log_err}" if log_err else f" · 로그 {log}"
@@ -1881,10 +1940,13 @@ class App:
             pass
         self.root.after(100, self.poll)
 
-    def set_busy(self, b):
+    def set_busy(self, b, stoppable=False):
         self.busy = b
+        self.stoppable = b and stoppable
         for w in (self.b_preview, self.b_run, self.b_all, self.b_none):
             w.config(state="disabled" if b else "normal")
+        for w in (self.b_stop, self.cleanup.b_stop):
+            w.config(state="normal" if self.stoppable else "disabled")
         self.cleanup.set_busy(b)
         self.update_undo()
 
@@ -2051,7 +2113,7 @@ class ProjectTab:
             kws = ", ".join(p["keywords"][:4]) + (f" 외 {len(p['keywords']) - 4}개" if len(p["keywords"]) > 4 else "")
             self.tree.insert("", "end", iid=str(i), tags=("done",) if p["status"] == "done" else (), values=(
                 p["name"], "진행 중" if p["status"] == "active" else "완료", kws, n,
-                f"{last:%Y-%m-%d}" if last else "-", folder or "(대상 기본폴더 없음)"))
+                f"{last:%Y-%m-%d}" if last else "-", self.app.short_dest(folder) or "(대상 기본폴더 없음)"))
         if self.sel is not None and 0 <= self.sel < len(self.projects):
             self.tree.selection_set(str(self.sel))
         self.update_buttons()
@@ -2237,6 +2299,10 @@ class ProjectTab:
             os.system(f'{"open" if sys.platform == "darwin" else "xdg-open"} "{folder}"')
 
 
+class Stopped(Exception):
+    """사용자가 중지를 눌렀다"""
+
+
 class CleanupTab:
     """모은 폴더를 한 번에 정리: 중복 → txt 모으기 → 규칙 → 이름+시기로 묶기"""
     PARTIAL = "◪"
@@ -2247,6 +2313,8 @@ class CleanupTab:
         self.staging = tk.StringVar(value=c["staging"])
         self.output = tk.StringVar(value=c["output"])
         self.window = tk.StringVar(value=str(c["window"]))
+        self.query = tk.StringVar()
+        self.query_job = None
         self.groups = None
         self.cache = {}
         self.ov = {"checked": {}, "group": {}}  # 직접 고친 내용. 다시 분석해도 적용한다
@@ -2254,6 +2322,7 @@ class CleanupTab:
         self.build(parent)
         for v in (self.staging, self.output, self.window):
             v.trace_add("write", lambda *_: self.save_cfg())
+        self.query.trace_add("write", lambda *_: self.on_query())
 
     @property
     def cfg(self):
@@ -2283,6 +2352,8 @@ class CleanupTab:
         self.b_analyze.pack(side="left")
         self.b_run = ttk.Button(bar, text="실행", command=self.run, style="Accent.TButton")
         self.b_run.pack(side="left", padx=4)
+        self.b_stop = ttk.Button(bar, text="중지", command=self.app.request_stop, state="disabled")
+        self.b_stop.pack(side="left", padx=(0, 4))
         self.b_undo = ttk.Button(bar, text="실행 되돌리기…", command=lambda: self.app.undo(self))
         self.b_undo.pack(side="left", padx=(0, 12))
         self.edit_buttons = []
@@ -2293,6 +2364,16 @@ class CleanupTab:
             self.edit_buttons.append(b)
         self.status = ttk.Label(page, text="모은 폴더와 결과 폴더를 정하고 분석을 누르세요.", padding=(8, 0))
         self.status.pack(fill="x")
+        sf = ttk.Frame(page, padding=(8, 6, 8, 0))
+        sf.pack(fill="x")
+        ttk.Label(sf, text="찾기").pack(side="left")
+        self.e_query = ttk.Entry(sf, textvariable=self.query, width=30)
+        self.e_query.pack(side="left", padx=4)
+        self.e_query.bind("<Escape>", lambda e: self.query.set(""))
+        self.found = ttk.Label(sf, foreground=HINT)
+        self.found.pack(side="left", padx=4)
+        ttk.Button(sf, text="모두 접기", command=lambda: self.open_all(False)).pack(side="right")
+        ttk.Button(sf, text="모두 펼치기", command=lambda: self.open_all(True)).pack(side="right", padx=4)
 
         fit(ttk.Label(page, foreground=HINT, padding=(8, 0, 8, 6), text=(
             "✓ 칸을 누르거나 줄을 고르고 스페이스를 누르면 실행에서 빼거나 넣어요. "
@@ -2359,17 +2440,24 @@ class CleanupTab:
         cfg = json.loads(json.dumps(self.cfg))
         rules = json.loads(json.dumps(self.app.rules))
         projects = json.loads(json.dumps(self.app.data["projects"]))
-        self.app.set_busy(True)
+        self.app.stop = stop = threading.Event()
+        self.app.set_busy(True, stoppable=True)
         self.tree.delete(*self.tree.get_children())
         self.status.config(text="읽는 중...")
 
+        def say(text):
+            if stop.is_set():
+                raise Stopped
+            self.q.put(("progress", text))
+
         def work():
             try:
-                say = lambda text: self.q.put(("progress", text))
                 loose, bundles, problems = scan_staging(cfg["staging"], set(cfg["explode"]), say)
                 dups = find_duplicates(loose, bundles, self.cache, say)
                 say("묶는 중...")
                 self.q.put(("done", build_cleanup(rules, cfg, loose, bundles, dups, projects), problems))
+            except Stopped:
+                self.q.put(("stopped",))
             except Exception as e:
                 self.q.put(("error", str(e)))
 
@@ -2386,6 +2474,9 @@ class CleanupTab:
                 self.app.set_busy(False)
                 if msg[0] == "error":
                     self.status.config(text=f"분석하다 멈췄어요: {msg[1]}")
+                    return
+                if msg[0] == "stopped":
+                    self.status.config(text="분석을 중지했어요. 아무것도 옮기지 않았어요.")
                     return
                 self.groups = msg[1]
                 applied, missed = apply_overrides(self.groups, self.ov, self.cfg["output"])
@@ -2425,19 +2516,49 @@ class CleanupTab:
         where = os.path.dirname(it["rel"]) or "(모은 폴더)"
         return (mark, f"{it['date']:%Y-%m-%d}", it["src"], where, self.short(it["folder"]) if it["folder"] else "(그대로 둠)")
 
+    def item_text(self, it):
+        text = it["name"]
+        if it["kind"] == "bundle":
+            text += f"  [폴더 · 파일 {it['count']}개]"
+        if it.get("keeper"):
+            try:
+                keeper = os.path.relpath(it["keeper"], self.cfg["staging"]).replace("\\", "/")
+            except ValueError:
+                keeper = it["keeper"]
+            text += f"  = {keeper} 와 같아서 그쪽을 남김"
+        return text
+
     def fill(self, open_label=None):
+        """묶음 목록을 다시 그린다. 찾기 칸에 글자가 있으면 이름·묶음·원래 위치에 그 글자가 든 것만 보인다."""
         self.set_headings(("✓", "날짜", "근거", "원래 위치", "이동 위치"))
         self.tree.delete(*self.tree.get_children())
+        q = self.query.get().strip().casefold()
+        shown = 0
         for gi, g in enumerate(self.groups):
+            whole = not q or q in g["label"].casefold()
+            items = [(ii, it) for ii, it in enumerate(g["items"])
+                     if whole or q in it["name"].casefold() or q in it["rel"].casefold()]
+            if not items:
+                continue
             gid = f"g{gi}"
-            self.tree.insert("", "end", iid=gid, text=self.group_text(g), open=g["label"] == open_label,
+            self.tree.insert("", "end", iid=gid, text=self.group_text(g), open=g["label"] == open_label or bool(q and not whole),
                              values=(self.group_mark(g), "", "", "", self.short(g["folder"]) if g["folder"] else ""),
                              tags=("group", "keep") if g["kind"] == "keep" else ("group",))
-            for ii, it in enumerate(g["items"]):
-                text = it["name"] + (f"  [폴더 · 파일 {it['count']}개]" if it["kind"] == "bundle" else "")
-                self.tree.insert(gid, "end", iid=f"i{gi}_{ii}", text=text, values=self.item_values(g, it),
+            for ii, it in items:
+                self.tree.insert(gid, "end", iid=f"i{gi}_{ii}", text=self.item_text(it), values=self.item_values(g, it),
                                  tags=("keep",) if g["kind"] == "keep" else ())
+            shown += len(items)
+        self.found.config(text=f"{shown}개 보임 · Esc로 지우기" if q else "")
         self.update_count()
+
+    def on_query(self):
+        if self.query_job:
+            self.app.root.after_cancel(self.query_job)
+        self.query_job = self.app.root.after(250, lambda: self.groups is not None and not self.app.busy and self.fill())
+
+    def open_all(self, on):
+        for gid in self.tree.get_children():
+            self.tree.item(gid, open=on)
 
     def update_count(self):
         if self.groups is None:
@@ -2464,10 +2585,13 @@ class CleanupTab:
 
     def refresh_group(self, gi):
         g = self.groups[gi]
+        if not self.tree.exists(f"g{gi}"):
+            return
         self.tree.item(f"g{gi}", text=self.group_text(g),
                        values=(self.group_mark(g), "", "", "", self.short(g["folder"]) if g["folder"] else ""))
         for ii, it in enumerate(g["items"]):
-            self.tree.item(f"i{gi}_{ii}", values=self.item_values(g, it))
+            if self.tree.exists(f"i{gi}_{ii}"):  # 찾기로 숨긴 항목은 건너뜀
+                self.tree.item(f"i{gi}_{ii}", values=self.item_values(g, it))
 
     # ---------- 고치기 ----------
     def ready(self):
@@ -2493,13 +2617,15 @@ class CleanupTab:
         self.update_count()
 
     def check_all(self, on):
+        """보이는 항목 전부 (찾기 중이면 찾은 것만)"""
         if not self.ready():
             return
         for gi, g in enumerate(self.groups):
-            if g["kind"] != "keep":
-                for it in g["items"]:
-                    it["checked"] = on
-                    self.ov["checked"][it["path"]] = on
+            if g["kind"] != "keep" and self.tree.exists(f"g{gi}"):
+                for ii, it in enumerate(g["items"]):
+                    if self.tree.exists(f"i{gi}_{ii}"):
+                        it["checked"] = on
+                        self.ov["checked"][it["path"]] = on
                 self.refresh_group(gi)
         self.update_count()
 
@@ -2600,9 +2726,10 @@ class CleanupTab:
         tg["items"].sort(key=lambda it: it["date"])
         self.groups = [g for g in self.groups if g["items"]]
         self.fill(open_label=tg["label"])
-        gi = self.groups.index(tg)
-        self.tree.selection_set(f"g{gi}")
-        self.tree.see(f"g{gi}")
+        gid = f"g{self.groups.index(tg)}"
+        if self.tree.exists(gid):
+            self.tree.selection_set(gid)
+            self.tree.see(gid)
 
     def explode(self):
         if not self.ready():
@@ -2638,7 +2765,7 @@ class CleanupTab:
         if not messagebox.askyesno("대청소", f"{n}개를 결과 폴더로 옮길까요?\n{self.cfg['output']}"):
             return
         groups, output = self.groups, self.cfg["output"]
-        self.app.start(lambda report: execute_cleanup(groups, output, report), n, "옮기는 중", self)
+        self.app.start(lambda report: execute_cleanup(groups, output, report, self.app.stop), n, "옮기는 중", self, stoppable=True)
 
     # 실행 결과 표시 (App.start가 부른다)
     def begin(self):
