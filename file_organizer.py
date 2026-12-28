@@ -1,369 +1,362 @@
-"""파일 정리 GUI (tkinter, 표준 라이브러리만 사용).
-
-- 규칙은 rules.json에 자동 저장 (실행 파일/스크립트와 같은 폴더)
-- 규칙은 위에서부터 우선 적용, '미분류'는 항상 마지막에 고정
-- 미리보기 → 실행, 실행 결과는 화면과 logs/ 폴더에 기록
-- 옵션: 폴더도 이동, 오늘 수정한 파일 제외
-"""
-
-import json
-import os
-import shutil
-import sys
+import json, os, sys, shutil, threading, datetime
 import tkinter as tk
-from datetime import date, datetime
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import ttk, messagebox, filedialog
 
 if getattr(sys, "frozen", False):
-    BASE_DIR = os.path.dirname(sys.executable)
+    BASE = os.path.dirname(sys.executable)
 else:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    BASE = os.path.dirname(os.path.abspath(__file__))
+RULES_FILE = os.path.join(BASE, "rules.json")
+LOGDIR = os.path.join(BASE, "logs")
+FALLBACK = "미분류"
 
-RULES_PATH = os.path.join(BASE_DIR, "rules.json")
-LOG_DIR = os.path.join(BASE_DIR, "logs")
-UNSORTED = "미분류"
-
-DEFAULT_CONFIG = {
-    "source": "",
-    "target": "",
-    "move_folders": False,
-    "skip_today": True,
+DEFAULT = {
+    "src": "C:/Users/me/Downloads",
+    "dst": "D:/작업",
+    "skip_today": False,
+    "dirs": True,
     "rules": [
-        {"folder": "문서", "keywords": [], "extensions": [".pdf", ".docx", ".hwp", ".txt", ".xlsx", ".pptx"]},
-        {"folder": "이미지", "keywords": [], "extensions": [".jpg", ".jpeg", ".png", ".gif", ".webp"]},
-        {"folder": "압축", "keywords": [], "extensions": [".zip", ".7z", ".rar"]},
-        {"folder": "설치파일", "keywords": [], "extensions": [".exe", ".msi", ".dmg", ".pkg"]},
+        {"name": "정책삭제", "keywords": "정책삭제|삭제요청|정책 삭제", "exts": "", "date": "Y"},
+        {"name": "이슈", "keywords": "이슈|장애|issue|incident", "exts": "", "date": "Y"},
+        {"name": "유지보수", "keywords": "유지보수|정기점검|caseopen|case open|case_open|release note|releasenote|release_note|릴리즈노트|패치", "exts": "", "date": "M"},
+        {"name": "월보", "keywords": "월보|월간보고", "exts": "", "date": "N"},
+        {"name": "주간보고", "keywords": "주간보고|주보|weekly", "exts": "", "date": "N"},
+        {"name": "가이드", "keywords": "가이드|guide|매뉴얼|manual|절차서", "exts": "", "date": "N"},
+        {"name": "현황", "keywords": "현황|목록|inventory", "exts": "", "date": "N"},
+        {"name": "방화벽", "keywords": "방화벽|FW|palo|NGF", "exts": "", "date": "N"},
+        {"name": "프록시", "keywords": "프록시|proxy|SWG|skyhigh|menlo", "exts": "", "date": "N"},
+        {"name": "관제장비", "keywords": "관제|TAP|IDS|sandbox|샌드박스", "exts": "", "date": "N"},
+        {"name": FALLBACK, "keywords": "", "exts": "", "date": "Y"},
     ],
 }
 
 
-def split_list(text):
-    return [t.strip() for t in text.replace(";", ",").split(",") if t.strip()]
+def split(s):
+    return [x.strip().lstrip(".").lower() for x in (s or "").split("|") if x.strip()]
 
 
-def norm_ext(ext):
-    ext = ext.lower()
-    return ext if ext.startswith(".") else "." + ext
+def load_settings():
+    if os.path.exists(RULES_FILE):
+        try:
+            with open(RULES_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            return {**DEFAULT, **data}
+        except Exception as e:
+            messagebox.showerror("오류", f"rules.json을 읽지 못해 기본값으로 시작해요.\n{e}")
+    return json.loads(json.dumps(DEFAULT))
 
 
-def load_config():
-    if not os.path.exists(RULES_PATH):
-        return json.loads(json.dumps(DEFAULT_CONFIG))
-    try:
-        with open(RULES_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return json.loads(json.dumps(DEFAULT_CONFIG))
-    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    cfg.update(data)
-    # 미분류는 규칙 목록에 저장하지 않는다 (항상 마지막에 고정)
-    cfg["rules"] = [r for r in cfg.get("rules", []) if r.get("folder") != UNSORTED]
-    return cfg
+def save_settings(data):
+    with open(RULES_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def save_config(cfg):
-    with open(RULES_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+def target_folder(rule, dst, mtime):
+    folder = os.path.join(dst, rule["name"])
+    if rule["date"] == "Y":
+        folder = os.path.join(folder, f"{mtime:%Y-%m-%d}_{rule['name']}")
+    elif rule["date"] == "M":
+        folder = os.path.join(folder, f"{mtime:%Y-%m}")
+    return folder
 
 
-def match_folder(name, is_dir, rules):
-    """이름에 맞는 첫 규칙의 폴더명을 돌려준다. 없으면 미분류."""
-    lower = name.lower()
-    ext = "" if is_dir else os.path.splitext(lower)[1]
-    for rule in rules:
-        keywords = [k.lower() for k in rule.get("keywords", [])]
-        exts = [norm_ext(e) for e in rule.get("extensions", [])]
-        if keywords and any(k in lower for k in keywords):
-            return rule["folder"]
-        if exts and ext in exts:
-            return rule["folder"]
-    return UNSORTED
-
-
-def unique_path(path):
-    if not os.path.exists(path):
-        return path
-    root, ext = os.path.splitext(path)
-    i = 1
-    while os.path.exists(f"{root} ({i}){ext}"):
-        i += 1
-    return f"{root} ({i}){ext}"
-
-
-def build_plan(cfg):
-    """(원본 경로, 대상 폴더 경로, 표시용 폴더명) 목록."""
-    source = cfg["source"]
-    target = cfg["target"] or source
-    rules = cfg["rules"]
-    dest_names = {r["folder"] for r in rules} | {UNSORTED}
-    today = date.today()
+def make_plan(data):
+    src, dst = data["src"], data["dst"]
+    today = datetime.date.today()
+    rules = [(r, split(r["keywords"]), split(r["exts"])) for r in data["rules"]]
     plan = []
-    for entry in sorted(os.scandir(source), key=lambda e: e.name.lower()):
-        is_dir = entry.is_dir()
-        if is_dir and not cfg["move_folders"]:
+    for e in sorted(os.scandir(src), key=lambda x: x.name.lower()):
+        is_dir = e.is_dir()
+        if (is_dir and not data["dirs"]) or (not is_dir and not e.is_file()):
             continue
-        if entry.name.startswith(".") or entry.name in ("desktop.ini", "Thumbs.db"):
+        if e.name.startswith("~$"):
             continue
-        # 정리 대상 폴더 자체는 옮기지 않는다
-        if is_dir and os.path.abspath(target) == os.path.abspath(source) and entry.name in dest_names:
+        mtime = datetime.datetime.fromtimestamp(e.stat().st_mtime)
+        if data["skip_today"] and mtime.date() == today:
             continue
-        if os.path.abspath(entry.path) == os.path.abspath(target):
-            continue
-        if cfg["skip_today"]:
-            mdate = datetime.fromtimestamp(entry.stat().st_mtime).date()
-            if mdate == today:
+        low = e.name.lower()
+        ext = "" if is_dir else os.path.splitext(e.name)[1].lstrip(".").lower()
+        for r, kws, exts in rules:
+            if kws and not any(k in low for k in kws):
                 continue
-        folder = match_folder(entry.name, is_dir, rules)
-        plan.append((entry.path, os.path.join(target, folder), folder))
+            if exts and (is_dir or ext not in exts):
+                continue
+            plan.append((r["name"], e.path, target_folder(r, dst, mtime)))
+            break
     return plan
 
 
-class App(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.title("파일 정리")
-        self.geometry("900x640")
-        self.minsize(760, 520)
-        self.cfg = load_config()
-        self.plan = []
+def unique_path(folder, name):
+    path = os.path.join(folder, name)
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(name)
+    i = 1
+    while os.path.exists(os.path.join(folder, f"{base} ({i}){ext}")):
+        i += 1
+    return os.path.join(folder, f"{base} ({i}){ext}")
 
-        self.source_var = tk.StringVar(value=self.cfg["source"])
-        self.target_var = tk.StringVar(value=self.cfg["target"])
-        self.move_folders_var = tk.BooleanVar(value=self.cfg["move_folders"])
-        self.skip_today_var = tk.BooleanVar(value=self.cfg["skip_today"])
 
-        self._build_ui()
-        self._refresh_rules()
-
-    # ---------- UI ----------
-    def _build_ui(self):
-        top = ttk.Frame(self, padding=8)
-        top.pack(fill="x")
-        for row, (label, var, cmd) in enumerate(
-            [("정리할 폴더", self.source_var, self._pick_source),
-             ("옮길 위치 (비우면 같은 폴더)", self.target_var, self._pick_target)]
-        ):
-            ttk.Label(top, text=label).grid(row=row, column=0, sticky="w", pady=2)
-            entry = ttk.Entry(top, textvariable=var)
-            entry.grid(row=row, column=1, sticky="ew", padx=6)
-            entry.bind("<FocusOut>", lambda e: self._save())
-            ttk.Button(top, text="찾아보기", command=cmd).grid(row=row, column=2)
-        top.columnconfigure(1, weight=1)
-
-        opts = ttk.Frame(self, padding=(8, 0))
-        opts.pack(fill="x")
-        ttk.Checkbutton(opts, text="폴더도 이동", variable=self.move_folders_var,
-                        command=self._save).pack(side="left")
-        ttk.Checkbutton(opts, text="오늘 수정한 파일 제외", variable=self.skip_today_var,
-                        command=self._save).pack(side="left", padx=12)
-
-        paned = ttk.PanedWindow(self, orient="horizontal")
-        paned.pack(fill="both", expand=True, padx=8, pady=8)
-
-        # 규칙
-        rule_frame = ttk.LabelFrame(paned, text="규칙 (위에서부터 우선)", padding=6)
-        self.rule_tree = ttk.Treeview(rule_frame, columns=("folder", "keywords", "exts"),
-                                      show="headings", height=10, selectmode="browse")
-        for col, text, width in (("folder", "폴더", 90), ("keywords", "키워드", 110), ("exts", "확장자", 140)):
-            self.rule_tree.heading(col, text=text)
-            self.rule_tree.column(col, width=width)
-        self.rule_tree.pack(fill="both", expand=True)
-        self.rule_tree.bind("<Double-1>", lambda e: self._edit_rule())
-        btns = ttk.Frame(rule_frame)
-        btns.pack(fill="x", pady=(6, 0))
-        for text, cmd in (("추가", self._add_rule), ("수정", self._edit_rule), ("삭제", self._delete_rule),
-                          ("▲", lambda: self._move_rule(-1)), ("▼", lambda: self._move_rule(1))):
-            ttk.Button(btns, text=text, command=cmd, width=5).pack(side="left", padx=1)
-        paned.add(rule_frame, weight=1)
-
-        # 미리보기
-        prev_frame = ttk.LabelFrame(paned, text="미리보기", padding=6)
-        self.prev_tree = ttk.Treeview(prev_frame, columns=("name", "dest"), show="headings")
-        self.prev_tree.heading("name", text="이름")
-        self.prev_tree.heading("dest", text="이동할 폴더")
-        self.prev_tree.column("name", width=280)
-        self.prev_tree.column("dest", width=100)
-        sb = ttk.Scrollbar(prev_frame, orient="vertical", command=self.prev_tree.yview)
-        self.prev_tree.configure(yscrollcommand=sb.set)
-        self.prev_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        paned.add(prev_frame, weight=2)
-
-        actions = ttk.Frame(self, padding=(8, 0))
-        actions.pack(fill="x")
-        ttk.Button(actions, text="미리보기", command=self.preview).pack(side="left")
-        ttk.Button(actions, text="실행", command=self.execute).pack(side="left", padx=6)
-        ttk.Button(actions, text="로그 폴더 열기", command=self._open_logs).pack(side="right")
-
-        log_frame = ttk.LabelFrame(self, text="로그", padding=6)
-        log_frame.pack(fill="both", padx=8, pady=8)
-        self.log_text = tk.Text(log_frame, height=8, state="disabled")
-        self.log_text.pack(fill="both", expand=True)
-
-    # ---------- 설정 저장 ----------
-    def _save(self):
-        self.cfg["source"] = self.source_var.get().strip()
-        self.cfg["target"] = self.target_var.get().strip()
-        self.cfg["move_folders"] = self.move_folders_var.get()
-        self.cfg["skip_today"] = self.skip_today_var.get()
+def execute(plan):
+    results = []
+    for rule, path, folder in plan:
         try:
-            save_config(self.cfg)
-        except OSError as e:
-            self.log(f"설정 저장 실패: {e}")
+            os.makedirs(folder, exist_ok=True)
+            dest = unique_path(folder, os.path.basename(path))
+            shutil.move(path, dest)
+            results.append((rule, path, dest, "완료"))
+        except Exception as e:
+            results.append((rule, path, folder, f"실패: {e}"))
+    os.makedirs(LOGDIR, exist_ok=True)
+    log = os.path.join(LOGDIR, datetime.date.today().strftime("%Y%m%d") + ".txt")
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(f"===== {datetime.datetime.now():%Y-%m-%d %H:%M:%S} =====\n")
+        for r in results:
+            f.write("\t".join(r) + "\n")
+    return results, log
 
-    def _pick_source(self):
-        path = filedialog.askdirectory(initialdir=self.source_var.get() or None)
-        if path:
-            self.source_var.set(path)
-            self._save()
 
-    def _pick_target(self):
-        path = filedialog.askdirectory(initialdir=self.target_var.get() or self.source_var.get() or None)
-        if path:
-            self.target_var.set(path)
-            self._save()
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("파일 정리")
+        root.geometry("960x720")
+        self.data = load_settings()
+        self.normalize()
+        self.src = tk.StringVar(value=self.data["src"])
+        self.dst = tk.StringVar(value=self.data["dst"])
+        self.skip_today = tk.BooleanVar(value=self.data["skip_today"])
+        self.dirs = tk.BooleanVar(value=self.data["dirs"])
+        self.f_name, self.f_kw, self.f_ext = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.f_mode = tk.StringVar(value="N")
+        self.build()
+        self.refresh()
+        for v in (self.src, self.dst, self.skip_today, self.dirs):
+            v.trace_add("write", lambda *_: self.save())
+
+    # ---------- 화면 ----------
+    def build(self):
+        top = ttk.Frame(self.root, padding=8)
+        top.pack(fill="x")
+        for i, (label, var) in enumerate((("원본(inbox)", self.src), ("대상 기본폴더", self.dst))):
+            ttk.Label(top, text=label, width=12).grid(row=i, column=0, sticky="w")
+            ttk.Entry(top, textvariable=var).grid(row=i, column=1, sticky="we", padx=4, pady=2)
+            ttk.Button(top, text="찾기", command=lambda v=var: self.pick(v)).grid(row=i, column=2)
+        top.columnconfigure(1, weight=1)
+        opt = ttk.Frame(self.root, padding=(8, 0))
+        opt.pack(fill="x")
+        ttk.Checkbutton(opt, text="폴더도 이동", variable=self.dirs).pack(side="left")
+        ttk.Checkbutton(opt, text="오늘 수정한 파일 제외", variable=self.skip_today).pack(side="left", padx=12)
+
+        mid = ttk.Frame(self.root, padding=8)
+        mid.pack(fill="both", expand=True)
+        cols = ("순위", "규칙명", "키워드", "확장자", "날짜폴더")
+        self.tree = ttk.Treeview(mid, columns=cols, show="headings", height=11, selectmode="browse")
+        for c, w in zip(cols, (50, 110, 440, 150, 70)):
+            self.tree.heading(c, text=c)
+            self.tree.column(c, width=w, anchor="center" if c in ("순위", "날짜폴더") else "w")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        side = ttk.Frame(mid, padding=(8, 0))
+        side.pack(side="left", fill="y")
+        ttk.Button(side, text="▲ 위로", command=lambda: self.move(-1)).pack(fill="x", pady=2)
+        ttk.Button(side, text="▼ 아래로", command=lambda: self.move(1)).pack(fill="x", pady=2)
+        ttk.Button(side, text="삭제", command=self.delete).pack(fill="x", pady=(16, 2))
+
+        form = ttk.LabelFrame(self.root, text="규칙 편집 (키워드·확장자는 | 로 구분, 대소문자 무시)", padding=8)
+        form.pack(fill="x", padx=8)
+        ttk.Label(form, text="규칙명").grid(row=0, column=0)
+        ttk.Entry(form, textvariable=self.f_name, width=14).grid(row=0, column=1, padx=4)
+        ttk.Label(form, text="키워드").grid(row=0, column=2)
+        ttk.Entry(form, textvariable=self.f_kw).grid(row=0, column=3, padx=4, sticky="we")
+        ttk.Label(form, text="확장자").grid(row=0, column=4)
+        ttk.Entry(form, textvariable=self.f_ext, width=14).grid(row=0, column=5, padx=4)
+        ttk.Label(form, text="날짜").grid(row=0, column=6)
+        ttk.Combobox(form, textvariable=self.f_mode, values=("Y", "M", "N"),
+                     width=3, state="readonly").grid(row=0, column=7, padx=4)
+        form.columnconfigure(3, weight=1)
+        btns = ttk.Frame(form)
+        btns.grid(row=1, column=0, columnspan=8, sticky="e", pady=(6, 0))
+        ttk.Button(btns, text="새 규칙 추가", command=self.add).pack(side="left", padx=2)
+        ttk.Button(btns, text="선택 규칙 수정", command=self.edit).pack(side="left", padx=2)
+
+        bar = ttk.Frame(self.root, padding=8)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="미리보기", command=self.preview).pack(side="left")
+        ttk.Button(bar, text="실행", command=self.run).pack(side="left", padx=6)
+        self.status = ttk.Label(bar, text="Y=일별 M=월별 N=없음 · 위에서부터 먼저 적용 · 미분류는 항상 마지막")
+        self.status.pack(side="right")
+
+        res = ttk.Frame(self.root, padding=(8, 0, 8, 8))
+        res.pack(fill="both", expand=True)
+        rcols = ("규칙", "이름", "이동 위치", "결과")
+        self.result = ttk.Treeview(res, columns=rcols, show="headings", height=9)
+        for c, w in zip(rcols, (90, 260, 460, 110)):
+            self.result.heading(c, text=c)
+            self.result.column(c, width=w)
+        self.result.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(res, command=self.result.yview)
+        sb.pack(side="left", fill="y")
+        self.result.configure(yscrollcommand=sb.set)
+
+    def pick(self, var):
+        d = filedialog.askdirectory()
+        if d:
+            var.set(d.replace("\\", "/"))
 
     # ---------- 규칙 ----------
-    def _refresh_rules(self, select=None):
-        self.rule_tree.delete(*self.rule_tree.get_children())
-        for i, r in enumerate(self.cfg["rules"]):
-            self.rule_tree.insert("", "end", iid=str(i), values=(
-                r["folder"], ", ".join(r.get("keywords", [])), ", ".join(r.get("extensions", []))))
-        self.rule_tree.insert("", "end", iid="unsorted", values=(UNSORTED, "(그 외 전부)", "고정"))
-        if select is not None:
-            self.rule_tree.selection_set(str(select))
+    @property
+    def rules(self):
+        return self.data["rules"]
 
-    def _selected_index(self):
-        sel = self.rule_tree.selection()
-        if not sel or sel[0] == "unsorted":
-            return None
-        return int(sel[0])
+    def normalize(self):
+        if not any(r["name"] == FALLBACK for r in self.rules):
+            self.rules.append({"name": FALLBACK, "keywords": "", "exts": "", "date": "Y"})
+        self.rules.sort(key=lambda r: r["name"] == FALLBACK)
 
-    def _rule_dialog(self, rule=None):
-        rule = rule or {"folder": "", "keywords": [], "extensions": []}
-        folder = simpledialog.askstring("규칙", "폴더 이름:", initialvalue=rule["folder"], parent=self)
-        if not folder or not folder.strip():
-            return None
-        folder = folder.strip()
-        if folder == UNSORTED:
-            messagebox.showwarning("규칙", f"'{UNSORTED}'는 고정 규칙이라 쓸 수 없습니다.")
-            return None
-        kw = simpledialog.askstring("규칙", "파일명 키워드 (쉼표로 구분, 비워도 됨):",
-                                    initialvalue=", ".join(rule["keywords"]), parent=self)
-        if kw is None:
-            return None
-        ex = simpledialog.askstring("규칙", "확장자 (쉼표로 구분, 예: pdf, .txt):",
-                                    initialvalue=", ".join(rule["extensions"]), parent=self)
-        if ex is None:
-            return None
-        keywords = split_list(kw)
-        extensions = [norm_ext(e) for e in split_list(ex)]
-        if not keywords and not extensions:
-            messagebox.showwarning("규칙", "키워드나 확장자 중 하나는 입력해야 합니다.")
-            return None
-        return {"folder": folder, "keywords": keywords, "extensions": extensions}
-
-    def _add_rule(self):
-        rule = self._rule_dialog()
-        if rule:
-            self.cfg["rules"].append(rule)
-            self._save()
-            self._refresh_rules(len(self.cfg["rules"]) - 1)
-
-    def _edit_rule(self):
-        i = self._selected_index()
-        if i is None:
-            return
-        rule = self._rule_dialog(self.cfg["rules"][i])
-        if rule:
-            self.cfg["rules"][i] = rule
-            self._save()
-            self._refresh_rules(i)
-
-    def _delete_rule(self):
-        i = self._selected_index()
-        if i is None:
-            return
-        if messagebox.askyesno("규칙 삭제", f"'{self.cfg['rules'][i]['folder']}' 규칙을 삭제할까요?"):
-            del self.cfg["rules"][i]
-            self._save()
-            self._refresh_rules()
-
-    def _move_rule(self, delta):
-        i = self._selected_index()
-        if i is None:
-            return
-        j = i + delta
-        rules = self.cfg["rules"]
-        if 0 <= j < len(rules):
-            rules[i], rules[j] = rules[j], rules[i]
-            self._save()
-            self._refresh_rules(j)
-
-    # ---------- 미리보기 / 실행 ----------
-    def log(self, msg):
-        line = f"[{datetime.now():%H:%M:%S}] {msg}"
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", line + "\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+    def save(self):
+        self.data.update(src=self.src.get().strip(), dst=self.dst.get().strip(),
+                         skip_today=self.skip_today.get(), dirs=self.dirs.get())
         try:
-            os.makedirs(LOG_DIR, exist_ok=True)
-            with open(os.path.join(LOG_DIR, f"{date.today():%Y-%m-%d}.log"), "a", encoding="utf-8") as f:
-                f.write(f"{datetime.now():%Y-%m-%d} {line}\n")
-        except OSError:
-            pass
+            save_settings(self.data)
+        except Exception as e:
+            messagebox.showerror("저장 실패", str(e))
 
-    def preview(self):
-        self._save()
-        source = self.cfg["source"]
-        if not source or not os.path.isdir(source):
-            messagebox.showwarning("미리보기", "정리할 폴더를 먼저 선택하세요.")
+    def refresh(self, select=None):
+        self.tree.delete(*self.tree.get_children())
+        for i, r in enumerate(self.rules):
+            self.tree.insert("", "end", iid=str(i),
+                             values=(i + 1, r["name"], r["keywords"], r["exts"], r["date"]))
+        if select is not None and 0 <= select < len(self.rules):
+            self.tree.selection_set(str(select))
+            self.tree.see(str(select))
+
+    def selected(self):
+        sel = self.tree.selection()
+        return int(sel[0]) if sel else None
+
+    def on_select(self, _):
+        i = self.selected()
+        if i is None:
+            return
+        r = self.rules[i]
+        self.f_name.set(r["name"])
+        self.f_kw.set(r["keywords"])
+        self.f_ext.set(r["exts"])
+        self.f_mode.set(r["date"])
+
+    def form_rule(self):
+        name = self.f_name.get().strip()
+        if not name:
+            messagebox.showwarning("확인", "규칙명을 입력해 주세요.")
+            return None
+        return {"name": name, "keywords": self.f_kw.get().strip(),
+                "exts": self.f_ext.get().strip(), "date": self.f_mode.get() or "N"}
+
+    def dup(self, name, skip=None):
+        return any(j != skip and r["name"] == name for j, r in enumerate(self.rules))
+
+    def add(self):
+        r = self.form_rule()
+        if not r:
+            return
+        if r["name"] == FALLBACK or self.dup(r["name"]):
+            messagebox.showwarning("확인", "같은 이름의 규칙이 있어요.")
+            return
+        if not r["keywords"] and not r["exts"]:
+            messagebox.showwarning("확인", "키워드나 확장자 중 하나는 입력해 주세요.")
+            return
+        i = len(self.rules) - 1
+        self.rules.insert(i, r)
+        self.save()
+        self.refresh(i)
+
+    def edit(self):
+        i, r = self.selected(), self.form_rule()
+        if i is None or not r:
+            return
+        if self.rules[i]["name"] == FALLBACK:
+            r.update(name=FALLBACK, keywords="", exts="")
+        elif r["name"] == FALLBACK or self.dup(r["name"], skip=i):
+            messagebox.showwarning("확인", "같은 이름의 규칙이 있어요.")
+            return
+        self.rules[i] = r
+        self.save()
+        self.refresh(i)
+
+    def delete(self):
+        i = self.selected()
+        if i is None:
+            return
+        if self.rules[i]["name"] == FALLBACK:
+            messagebox.showinfo("안내", "미분류 규칙은 지울 수 없어요.")
+            return
+        if messagebox.askyesno("삭제", f"'{self.rules[i]['name']}' 규칙을 지울까요?"):
+            del self.rules[i]
+            self.save()
+            self.refresh(min(i, len(self.rules) - 1))
+
+    def move(self, d):
+        i = self.selected()
+        if i is None:
+            return
+        j = i + d
+        if j < 0 or j >= len(self.rules) or FALLBACK in (self.rules[i]["name"], self.rules[j]["name"]):
+            return
+        self.rules[i], self.rules[j] = self.rules[j], self.rules[i]
+        self.save()
+        self.refresh(j)
+
+    # ---------- 실행 ----------
+    def check_paths(self):
+        src, dst = self.data["src"], self.data["dst"]
+        if not os.path.isdir(src):
+            messagebox.showwarning("확인", "원본(inbox) 폴더가 없어요.")
             return False
-        try:
-            self.plan = build_plan(self.cfg)
-        except OSError as e:
-            messagebox.showerror("미리보기", f"폴더를 읽을 수 없습니다: {e}")
+        a = os.path.normcase(os.path.abspath(src)) + os.sep
+        b = os.path.normcase(os.path.abspath(dst)) + os.sep
+        if b.startswith(a):
+            messagebox.showwarning("확인", "대상 폴더가 inbox 안에 있으면 안 돼요.")
             return False
-        self.prev_tree.delete(*self.prev_tree.get_children())
-        for src, _, folder in self.plan:
-            name = os.path.basename(src) + ("/" if os.path.isdir(src) else "")
-            self.prev_tree.insert("", "end", values=(name, folder))
-        self.log(f"미리보기: {len(self.plan)}개 항목")
         return True
 
-    def execute(self):
-        if not self.preview():
-            return
-        if not self.plan:
-            messagebox.showinfo("실행", "옮길 항목이 없습니다.")
-            return
-        if not messagebox.askyesno("실행", f"{len(self.plan)}개 항목을 이동할까요?"):
-            return
-        moved = failed = 0
-        for src, dest_dir, _ in self.plan:
-            try:
-                os.makedirs(dest_dir, exist_ok=True)
-                dest = unique_path(os.path.join(dest_dir, os.path.basename(src)))
-                shutil.move(src, dest)
-                moved += 1
-                self.log(f"이동: {src} -> {dest}")
-            except (OSError, shutil.Error) as e:
-                failed += 1
-                self.log(f"실패: {src} ({e})")
-        self.log(f"완료: 이동 {moved}개, 실패 {failed}개")
-        self.preview()
-        messagebox.showinfo("실행", f"이동 {moved}개, 실패 {failed}개")
+    def show(self, rows):
+        self.result.delete(*self.result.get_children())
+        for row in rows:
+            self.result.insert("", "end", values=row)
 
-    def _open_logs(self):
-        os.makedirs(LOG_DIR, exist_ok=True)
-        if sys.platform.startswith("win"):
-            os.startfile(LOG_DIR)
-        elif sys.platform == "darwin":
-            os.system(f'open "{LOG_DIR}"')
-        else:
-            os.system(f'xdg-open "{LOG_DIR}"')
+    def preview(self):
+        self.save()
+        if not self.check_paths():
+            return
+        plan = make_plan(self.data)
+        self.show([(r, os.path.basename(p), f, "예정") for r, p, f in plan])
+        self.status.config(text=f"이동 예정 {len(plan)}개")
+
+    def run(self):
+        self.save()
+        if not self.check_paths():
+            return
+        plan = make_plan(self.data)
+        if not plan:
+            self.show([])
+            self.status.config(text="옮길 파일이 없어요")
+            return
+        if not messagebox.askyesno("실행", f"{len(plan)}개를 실제로 옮길까요?"):
+            return
+        self.status.config(text="옮기는 중...")
+
+        def work():
+            results, log = execute(plan)
+            ok = sum(1 for r in results if r[3] == "완료")
+            rows = [(r, os.path.basename(p), d, s) for r, p, d, s in results]
+            self.root.after(0, lambda: (self.show(rows),
+                                        self.status.config(text=f"완료 {ok} / 전체 {len(results)} · 로그 {log}")))
+
+        threading.Thread(target=work, daemon=True).start()
 
 
 if __name__ == "__main__":
-    App().mainloop()
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
