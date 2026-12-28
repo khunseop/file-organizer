@@ -1,6 +1,6 @@
 import json, os, re, sys, shutil, threading, queue, datetime
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, font as tkfont
 
 if getattr(sys, "frozen", False):
     BASE = os.path.dirname(sys.executable)
@@ -12,6 +12,7 @@ FALLBACK = "미분류"
 DATE_LABELS = {"N": "없음", "M": "월별", "Y": "일별"}
 ACTIONS = ("move", "keep", "group")  # group은 미분류만: 이름+시기로 묶어 tasks/연-월
 CHECK, UNCHECK, NOCHECK = "☑", "☐", "—"
+HINT, MUTED, ERROR = "#5F6368", "#70757A", "#B3261E"  # 안내문, 흐린 행, 오류 (배경 대비 4.5:1 이상)
 
 # 옮기지 않는 파일: 받는 중인 파일, 임시/시스템 파일
 SKIP_PREFIXES = ("~$", ".")
@@ -468,8 +469,16 @@ def locked(job):
     return wrapper
 
 
+RUN_KINDS = {"daily": "정리", "cleanup": "대청소", "auto": "자동 정리"}
+
+
+def run_name(kind):
+    """실행 기록 파일 이름: 시각-종류.jsonl"""
+    return f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{kind}.jsonl"
+
+
 @locked
-def execute(plan, report=lambda row: None):
+def execute(plan, report=lambda row: None, kind="daily", name=None):
     """[(규칙명, 원본, 폴더)]를 옮긴다. 옮긴 내역은 되돌리기용 기록에 한 줄씩 남긴다.
     (결과 목록, 로그 경로, 로그 오류)"""
     results = []
@@ -477,7 +486,7 @@ def execute(plan, report=lambda row: None):
     record = None
     try:
         os.makedirs(run_dir(), exist_ok=True)
-        record = open(os.path.join(run_dir(), f"{datetime.datetime.now():%Y%m%d-%H%M%S}.jsonl"), "a", encoding="utf-8")
+        record = open(os.path.join(run_dir(), name or run_name(kind)), "a", encoding="utf-8")
     except OSError as e:
         log.error = log.error or f"되돌리기 기록 실패: {e}"
     try:
@@ -515,6 +524,32 @@ def last_run():
     except OSError:
         return None
     return os.path.join(run_dir(), names[-1]) if names else None
+
+
+def run_info(path):
+    """실행 기록 → (종류 이름, 'YYYY-MM-DD HH:MM'). 종류가 없는 예전 기록은 '정리'"""
+    base = os.path.basename(path)[:-len(".jsonl")]
+    stamp, kind = base[:15], base[16:]
+    when = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
+    return RUN_KINDS.get(kind, "정리"), when
+
+
+def run_list(limit=30):
+    """되돌릴 수 있는 실행 기록, 최근 것부터 [(경로, 종류, 시각, 개수)]"""
+    try:
+        names = sorted((n for n in os.listdir(run_dir()) if n.endswith(".jsonl") and not n.endswith(".undone.jsonl")),
+                       reverse=True)[:limit]
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        path = os.path.join(run_dir(), n)
+        try:
+            count = len(read_run(path))
+        except (OSError, ValueError):
+            continue
+        out.append((path, *run_info(path), count))
+    return out
 
 
 def read_run(path):
@@ -841,6 +876,46 @@ def group_runs(pending, output, window):
     return out
 
 
+def apply_overrides(groups, ov, output):
+    """대청소에서 직접 고친 내용(체크, 묶음 이름·합치기)을 새 분석 결과에 다시 적용한다.
+    ov = {"checked": {경로: bool}, "group": {경로: 묶음 label}}. (적용한 수, 못 한 수)"""
+    by_path = {it["path"]: (g, it) for g in groups for it in g["items"]}
+    labels = {g["label"].lower(): g for g in groups}
+    applied = missed = 0
+    for path, label in ov["group"].items():
+        hit = by_path.get(path)
+        if not hit or hit[0]["kind"] not in ("group", "single"):
+            missed += 1
+            continue
+        g, it = hit
+        tg = labels.get(label.lower())
+        if tg is None:
+            tg = {"label": label, "kind": "group", "folder": os.path.join(output, *label.split("/")), "items": []}
+            groups.append(tg)
+            labels[label.lower()] = tg
+        elif tg["kind"] != "group":
+            missed += 1
+            continue
+        if tg is not g:
+            g["items"] = [x for x in g["items"] if x is not it]
+            it["folder"] = tg["folder"]
+            tg["items"].append(it)
+            by_path[path] = (tg, it)
+        applied += 1
+    for path, on in ov["checked"].items():
+        hit = by_path.get(path)
+        if not hit or hit[0]["kind"] == "keep":
+            missed += 1
+            continue
+        hit[1]["checked"] = on
+        applied += 1
+    for g in groups:
+        if g["kind"] == "group":
+            g["items"].sort(key=lambda it: it["date"])
+    groups[:] = [g for g in groups if g["items"]]
+    return applied, missed
+
+
 def check_cleanup(cfg, rules):
     staging, output = cfg["staging"], cfg["output"]
     if not staging or not os.path.isdir(staging):
@@ -879,7 +954,7 @@ def execute_cleanup(groups, output, report=lambda row: None):
             if it["checked"] and g["kind"] != "keep":
                 todo.append((g["label"], it["path"], it["folder"]))
                 info[it["path"]] = (g["kind"], it)
-    results, log, log_err = execute(todo, report)
+    results, log, log_err = execute(todo, report, kind="cleanup")
     dup_rows, txt_rows = [], []
     for label, src, dest, state in results:
         if state != "완료":
@@ -934,8 +1009,32 @@ def schedule_args(time):
     return ["/Create", "/F", "/TN", TASK_NAME, "/TR", auto_command(), "/SC", "DAILY", "/ST", time]
 
 
+def auto_last_path():
+    return os.path.join(LOGDIR, "자동정리_마지막.json")
+
+
+def write_auto_last(moved=0, failed=0, problems=0, error="", run=""):
+    """마지막 자동 정리 결과를 남긴다. 앱을 열면 이걸 보여준다."""
+    info = {"time": f"{datetime.datetime.now():%Y-%m-%d %H:%M}", "moved": moved, "failed": failed,
+            "problems": problems, "error": error, "run": run, "seen": False}
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        with open(auto_last_path(), "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def read_auto_last():
+    try:
+        with open(auto_last_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def auto_run():
-    """창 없이 한 번 정리한다 (작업 스케줄러용). 결과는 로그에 남는다."""
+    """창 없이 한 번 정리한다 (작업 스케줄러용). 결과는 로그와 자동정리_마지막.json에 남는다."""
     data, notice = load_settings()
     err = check_settings(data)
     if notice or err:
@@ -944,6 +1043,7 @@ def auto_run():
             log.write(line.replace("\n", " "))
         log.close()
         if err:
+            write_auto_last(error=err.replace("\n", " "))
             return 1
     plan, problems = make_plan(data)
     todo = [(it["rule"], it["path"], it["folder"]) for it in plan if not it["keep"]]
@@ -952,17 +1052,35 @@ def auto_run():
         for line in problems:
             log.write(line)
         log.close()
-    if todo:
-        results, log, log_err = execute(todo)
-        if log_err and not results:
-            log = Log("자동 실행")
-            log.write(log_err)
-            log.close()
-            return 1
+    if not todo:
+        write_auto_last(problems=len(problems))
+        return 0
+    name = run_name("auto")
+    results, log, log_err = execute(todo, kind="auto", name=name)
+    if log_err and not results:
+        log = Log("자동 실행")
+        log.write(log_err)
+        log.close()
+        write_auto_last(problems=len(problems), error=log_err)
+        return 1
+    moved = sum(1 for r in results if r[3] == "완료")
+    failed = sum(1 for r in results if r[3].startswith("실패"))
+    write_auto_last(moved, failed, len(problems), run=name if moved else "")
     return 0
 
 
 # ---------- 화면 ----------
+def fit(label):
+    """안내문 줄바꿈 폭을 실제 칸 폭에 맞춘다 (잘림 방지). label을 돌려준다."""
+    label.bind("<Configure>", lambda e: label.config(wraplength=max(e.width - 4, 80)))
+    return label
+
+
+def say(label, text, error=False):
+    """안내는 회색, 오류는 빨강"""
+    label.config(text=text, foreground=ERROR if error else HINT)
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -993,6 +1111,7 @@ class App:
         self.refresh(0)
         self.update_undo()
         self.update_auto_state()
+        self.update_banner()
         for v in (self.dst, self.min_age, self.dirs, self.auto_time):
             v.trace_add("write", lambda *_: self.save())
         for v in (self.f_name, self.f_ext, self.f_dest, self.f_date, self.f_action, self.f_word, self.f_window):
@@ -1003,14 +1122,23 @@ class App:
             root.after(200, lambda: messagebox.showwarning("rules.json", notice))
 
     def build(self):
+        base = tkfont.nametofont("TkDefaultFont")
+        self.bold = base.copy()
+        self.bold.configure(weight="bold")
+        ttk.Style().configure("Accent.TButton", font=self.bold)
         nb = ttk.Notebook(self.root)
         nb.pack(fill="both", expand=True)
+        self.nb = nb
         page = ttk.Frame(nb)
-        nb.add(page, text="일상 정리")
+        nb.add(page, text="정리")
+        rpage = ttk.Frame(nb)
+        nb.add(rpage, text="규칙")
         ppage = ttk.Frame(nb)
         nb.add(ppage, text="프로젝트")
         cpage = ttk.Frame(nb)
         nb.add(cpage, text="대청소 (한 번에 정리)")
+
+        # ----- 정리: 무엇을 어디로 옮길지 보고 실행 -----
         top = ttk.Frame(page, padding=8)
         top.pack(fill="x")
         ttk.Label(top, text="원본 폴더", width=12).grid(row=0, column=0, sticky="nw", pady=2)
@@ -1024,24 +1152,68 @@ class App:
         ttk.Entry(top, textvariable=self.dst).grid(row=1, column=1, sticky="we", padx=4, pady=2)
         ttk.Button(top, text="찾기", command=lambda: self.pick(self.dst)).grid(row=1, column=2)
         top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="대상 조건", width=12).grid(row=2, column=0, sticky="w", pady=(4, 0))
         opt = ttk.Frame(top)
-        opt.grid(row=2, column=1, sticky="w")
+        opt.grid(row=2, column=1, sticky="w", padx=4, pady=(4, 0))
+        ttk.Spinbox(opt, from_=0, to=365, width=4, textvariable=self.min_age).pack(side="left")
+        ttk.Label(opt, text="일 넘게 손대지 않은 파일만 (0이면 전부 · 수정일 기준)").pack(side="left", padx=(4, 16))
         ttk.Checkbutton(opt, text="폴더도 이동", variable=self.dirs).pack(side="left")
-        ttk.Spinbox(opt, from_=0, to=365, width=4, textvariable=self.min_age).pack(side="left", padx=(16, 4))
-        ttk.Label(opt, text="일 넘게 손대지 않은 파일만 (0이면 전부 · 수정일 기준)").pack(side="left")
+        ttk.Label(top, text="자동 정리", width=12).grid(row=3, column=0, sticky="w", pady=(4, 0))
         auto = ttk.Frame(top)
-        auto.grid(row=3, column=1, sticky="w", pady=(4, 0))
-        ttk.Label(auto, text="자동 정리: 매일").pack(side="left")
+        auto.grid(row=3, column=1, sticky="w", padx=4, pady=(4, 0))
+        ttk.Label(auto, text="매일").pack(side="left")
         ttk.Entry(auto, textvariable=self.auto_time, width=6).pack(side="left", padx=4)
         self.b_auto_on = ttk.Button(auto, text="등록", command=self.auto_on)
         self.b_auto_on.pack(side="left")
         self.b_auto_off = ttk.Button(auto, text="해제", command=self.auto_off)
         self.b_auto_off.pack(side="left", padx=4)
-        self.auto_state = ttk.Label(auto, foreground="gray")
+        self.auto_state = ttk.Label(auto, foreground=HINT)
         self.auto_state.pack(side="left", padx=4)
 
-        paned = ttk.PanedWindow(page, orient="horizontal")
-        paned.pack(fill="both", expand=True, padx=8)
+        # 지난 자동 정리 결과 (있을 때만 보인다)
+        self.banner = tk.Frame(page, padx=10, pady=6)
+        self.banner_text = tk.Label(self.banner, justify="left", anchor="w")
+        self.banner_text.pack(side="left", fill="x", expand=True)
+        self.banner_buttons = ttk.Frame(self.banner)
+        self.banner_buttons.pack(side="right")
+
+        bar = ttk.Frame(page, padding=(8, 4))
+        bar.pack(fill="x")
+        self.bar = bar
+        self.b_preview = ttk.Button(bar, text="미리보기", command=self.preview)
+        self.b_preview.pack(side="left")
+        self.b_run = ttk.Button(bar, text="실행", command=self.run, style="Accent.TButton")
+        self.b_run.pack(side="left", padx=(6, 0))
+        self.b_all = ttk.Button(bar, text="모두 선택", command=lambda: self.check_all(True))
+        self.b_all.pack(side="left", padx=(24, 0))
+        self.b_none = ttk.Button(bar, text="모두 해제", command=lambda: self.check_all(False))
+        self.b_none.pack(side="left", padx=4)
+        ttk.Button(bar, text="로그 폴더", command=self.open_logs).pack(side="right")
+        self.b_undo = ttk.Button(bar, text="실행 되돌리기…", command=self.undo)
+        self.b_undo.pack(side="right", padx=4)
+        self.status = ttk.Label(page, text="미리보기를 누르면 옮길 파일과 위치가 아래에 나와요.", padding=(8, 2))
+        self.status.pack(fill="x")
+
+        fit(ttk.Label(page, text="✓ 칸을 누르거나 줄을 고르고 스페이스를 누르면 실행에서 빼거나 넣을 수 있어요",
+                      foreground=HINT, padding=(8, 0, 8, 6))).pack(side="bottom", fill="x")
+        res = ttk.Frame(page, padding=(8, 4, 8, 4))
+        res.pack(fill="both", expand=True)
+        rcols = ("✓", "규칙", "이름", "원본 폴더", "이동 위치", "결과")
+        self.result = ttk.Treeview(res, columns=rcols, show="headings")
+        for c, w in zip(rcols, (32, 90, 240, 200, 380, 120)):
+            self.result.heading(c, text=c)
+            self.result.column(c, width=w, anchor="center" if c == "✓" else "w", stretch=c != "✓")
+        self.result.tag_configure("keep", foreground=MUTED)
+        self.result.pack(side="left", fill="both", expand=True)
+        rs = ttk.Scrollbar(res, command=self.result.yview)
+        rs.pack(side="left", fill="y")
+        self.result.configure(yscrollcommand=rs.set)
+        self.result.bind("<Button-1>", self.on_result_click)
+        self.result.bind("<space>", lambda e: self.toggle(self.result.selection()))
+
+        # ----- 규칙: 목록과 편집 -----
+        paned = ttk.PanedWindow(rpage, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=8, pady=8)
 
         left = ttk.LabelFrame(paned, text="규칙 (위에서부터 먼저 적용 · 미분류는 항상 마지막)", padding=6)
         cols = ("순위", "규칙명", "조건", "이동 위치", "건수", "상태")
@@ -1049,7 +1221,7 @@ class App:
         for c, w in zip(cols, (40, 100, 180, 230, 45, 140)):
             self.tree.heading(c, text=c)
             self.tree.column(c, width=w, anchor="center" if c in ("순위", "건수") else "w")
-        self.tree.tag_configure("warn", foreground="#c0392b")
+        self.tree.tag_configure("warn", foreground=ERROR)
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         lb = ttk.Frame(left)
@@ -1058,7 +1230,7 @@ class App:
         ttk.Button(lb, text="▲", width=3, command=lambda: self.move(-1)).pack(side="left", padx=(8, 0))
         ttk.Button(lb, text="▼", width=3, command=lambda: self.move(1)).pack(side="left")
         ttk.Button(lb, text="삭제", command=self.delete).pack(side="right")
-        ttk.Label(lb, text="건수는 미리보기 기준", foreground="gray").pack(side="right", padx=8)
+        ttk.Label(lb, text="건수는 '정리' 탭 미리보기 기준", foreground=HINT).pack(side="right", padx=8)
         paned.add(left, weight=3)
 
         form = ttk.LabelFrame(paned, text="규칙 편집", padding=8)
@@ -1087,24 +1259,24 @@ class App:
         self.t_kw.pack(side="left", fill="both", expand=True)
         ks.pack(side="left", fill="y")
         self.t_kw.bind("<<Modified>>", self.on_kw_modified)
-        ttk.Label(form, text="한 줄에 하나 · 대소문자 무시 · 하나만 들어 있어도 일치",
-                  foreground="gray").grid(row=3, column=1, columnspan=2, sticky="w")
+        fit(ttk.Label(form, text="한 줄에 하나 · 대소문자 무시 · 하나만 들어 있어도 일치",
+                      foreground=HINT)).grid(row=3, column=1, columnspan=2, sticky="we")
         self.c_word = ttk.Checkbutton(form, text="영문·숫자는 단어 단위로만 (FW가 fwd에는 안 걸림)", variable=self.f_word)
         self.c_word.grid(row=4, column=1, columnspan=2, sticky="w")
 
         ttk.Label(form, text="확장자").grid(row=5, column=0, sticky="w", pady=(6, 2))
         self.e_ext = ttk.Entry(form, textvariable=self.f_ext)
         self.e_ext.grid(row=5, column=1, columnspan=2, sticky="we", pady=(6, 2))
-        ttk.Label(form, text="예: pdf, xlsx · 비우면 모든 확장자 · 키워드와 함께 쓰면 둘 다 맞아야 함",
-                  foreground="gray").grid(row=6, column=1, columnspan=2, sticky="w")
+        fit(ttk.Label(form, text="예: pdf, xlsx · 비우면 모든 확장자 · 키워드와 함께 쓰면 둘 다 맞아야 함",
+                      foreground=HINT)).grid(row=6, column=1, columnspan=2, sticky="we")
 
         ttk.Label(form, text="이동 위치").grid(row=7, column=0, sticky="w", pady=(6, 2))
         self.e_dest = ttk.Entry(form, textvariable=self.f_dest)
         self.e_dest.grid(row=7, column=1, sticky="we", pady=(6, 2))
         self.b_dest = ttk.Button(form, text="찾기", command=lambda: self.pick(self.f_dest))
         self.b_dest.grid(row=7, column=2, padx=(4, 0))
-        self.dest_hint = ttk.Label(form, foreground="gray")
-        self.dest_hint.grid(row=8, column=1, columnspan=2, sticky="w")
+        self.dest_hint = fit(ttk.Label(form, foreground=HINT))
+        self.dest_hint.grid(row=8, column=1, columnspan=2, sticky="we")
 
         ttk.Label(form, text="날짜 폴더").grid(row=9, column=0, sticky="w", pady=(6, 2))
         df = ttk.Frame(form)
@@ -1115,8 +1287,8 @@ class App:
             rb.pack(side="left", padx=(0, 10))
             self.r_date.append(rb)
         ttk.Label(form, text="예시").grid(row=10, column=0, sticky="nw")
-        self.example = ttk.Label(form, wraplength=380, justify="left")
-        self.example.grid(row=10, column=1, columnspan=2, sticky="w")
+        self.example = fit(ttk.Label(form, justify="left"))
+        self.example.grid(row=10, column=1, columnspan=2, sticky="we")
 
         fb = ttk.Frame(form)
         fb.grid(row=11, column=0, columnspan=3, sticky="we", pady=(10, 0))
@@ -1124,44 +1296,11 @@ class App:
         self.b_apply.pack(side="right")
         self.b_cancel = ttk.Button(fb, text="취소", command=self.cancel)
         self.b_cancel.pack(side="right", padx=4)
-        self.form_msg = ttk.Label(fb, foreground="#c0392b", wraplength=280, justify="left")
+        self.form_msg = fit(ttk.Label(fb, justify="left"))
         self.form_msg.pack(side="left", fill="x", expand=True)
         form.columnconfigure(1, weight=1)
         form.rowconfigure(2, weight=1)
         paned.add(form, weight=2)
-
-        bar = ttk.Frame(page, padding=8)
-        bar.pack(fill="x")
-        self.b_preview = ttk.Button(bar, text="미리보기", command=self.preview)
-        self.b_preview.pack(side="left")
-        self.b_run = ttk.Button(bar, text="실행", command=self.run)
-        self.b_run.pack(side="left", padx=6)
-        self.b_all = ttk.Button(bar, text="모두 선택", command=lambda: self.check_all(True))
-        self.b_all.pack(side="left", padx=(12, 0))
-        self.b_none = ttk.Button(bar, text="모두 해제", command=lambda: self.check_all(False))
-        self.b_none.pack(side="left", padx=4)
-        self.b_undo = ttk.Button(bar, text="마지막 실행 되돌리기", command=self.undo)
-        self.b_undo.pack(side="left", padx=(12, 0))
-        ttk.Button(bar, text="로그 폴더", command=self.open_logs).pack(side="left", padx=4)
-        self.status = ttk.Label(bar, text="")
-        self.status.pack(side="right")
-
-        res = ttk.Frame(page, padding=(8, 0, 8, 8))
-        res.pack(fill="both", expand=True)
-        rcols = ("✓", "규칙", "이름", "원본 폴더", "이동 위치", "결과")
-        self.result = ttk.Treeview(res, columns=rcols, show="headings", height=9)
-        for c, w in zip(rcols, (32, 90, 240, 200, 380, 120)):
-            self.result.heading(c, text=c)
-            self.result.column(c, width=w, anchor="center" if c == "✓" else "w", stretch=c != "✓")
-        self.result.tag_configure("keep", foreground="gray")
-        self.result.pack(side="left", fill="both", expand=True)
-        rs = ttk.Scrollbar(res, command=self.result.yview)
-        rs.pack(side="left", fill="y")
-        self.result.configure(yscrollcommand=rs.set)
-        self.result.bind("<Button-1>", self.on_result_click)
-        self.result.bind("<space>", lambda e: self.toggle(self.result.selection()))
-        ttk.Label(page, text="✓ 칸을 누르거나 줄을 고르고 스페이스를 누르면 실행에서 빼거나 넣을 수 있어요",
-                  foreground="gray", padding=(8, 0, 8, 6)).pack(anchor="w")
         self.projects = ProjectTab(self, ppage)
         self.cleanup = CleanupTab(self, cpage)
 
@@ -1220,6 +1359,7 @@ class App:
             self.cleanup.invalidate()
         if self.plan is not None:
             self.plan = None
+            self.b_run.config(text="실행")
             self.status.config(text="설정이 바뀌었어요. 미리보기를 다시 해 주세요.")
         if self.hits:
             self.hits = {}
@@ -1309,13 +1449,10 @@ class App:
         self.r_group.config(state="normal" if fb else "disabled")
         self.loading = False
         self.set_dirty(False)
-        if fb:
-            msg = "미분류는 동작, 이동 위치, 날짜 폴더만 바꿀 수 있어요."
-        elif i in getattr(self, "shadow", {}):
-            msg = f"위의 '{self.shadow[i]}' 규칙이 이 규칙에 맞는 파일을 모두 먼저 가져가요. 순서나 조건을 확인해 주세요."
+        if i in getattr(self, "shadow", {}):
+            say(self.form_msg, f"위의 '{self.shadow[i]}' 규칙이 이 규칙에 맞는 파일을 모두 먼저 가져가요. 순서나 조건을 확인해 주세요.", True)
         else:
-            msg = ""
-        self.form_msg.config(text=msg)
+            say(self.form_msg, "미분류는 동작, 이동 위치, 날짜 폴더만 바꿀 수 있어요." if fb else "")
         self.update_example()
 
     def on_kw_modified(self, _):
@@ -1399,7 +1536,7 @@ class App:
         r = self.form_rule()
         err = self.rule_error(r, self.sel)
         if err:
-            self.form_msg.config(text=err)
+            say(self.form_msg, err, True)
             return False
         if self.sel < 0:
             i = len(self.rules) - 1
@@ -1413,7 +1550,7 @@ class App:
         self.refresh(i)
         self.load_form(i)
         if not self.form_msg.cget("text"):
-            self.form_msg.config(text="적용했어요.")
+            say(self.form_msg, "적용했어요.")
         return True
 
     def cancel(self):
@@ -1515,6 +1652,7 @@ class App:
         if keeps:
             text += f" · 그대로 둠 {keeps}개"
         self.status.config(text=text)
+        self.b_run.config(text=f"실행 ({moves}개)")
 
     def toggle(self, iids):
         if self.busy or self.plan is None:
@@ -1561,22 +1699,125 @@ class App:
         self.start(lambda report: execute(todo, report), len(todo), "옮기는 중")
 
     def undo(self, sink=None):
+        """실행 기록을 골라 되돌린다. 기록이 하나면 바로 확인창."""
         if self.busy:
             return
-        path = last_run()
-        if not path:
+        runs = run_list()
+        if not runs:
             messagebox.showinfo("되돌리기", "되돌릴 실행 기록이 없어요.")
             return
+        run = runs[0] if len(runs) == 1 else self.pick_run(runs)
+        if run:
+            self.undo_run(run[0], sink, newest=run is runs[0])
+
+    def pick_run(self, runs):
+        """되돌릴 실행 고르기 창. 고른 (경로, 종류, 시각, 개수) 또는 None"""
+        top = tk.Toplevel(self.root)
+        top.title("되돌릴 실행 고르기")
+        top.transient(self.root)
+        ttk.Label(top, text="아직 되돌리지 않은 실행이에요. 하나를 골라 되돌리세요.", padding=(10, 10, 10, 4)).pack(anchor="w")
+        tv = ttk.Treeview(top, columns=("종류", "시각", "개수"), show="headings", height=min(len(runs), 10), selectmode="browse")
+        for c, w in (("종류", 100), ("시각", 150), ("개수", 80)):
+            tv.heading(c, text=c)
+            tv.column(c, width=w, anchor="w" if c == "종류" else "center")
+        for i, (_, kind, when, count) in enumerate(runs):
+            tv.insert("", "end", iid=str(i), values=(kind, when, f"{count}개"))
+        tv.pack(fill="both", expand=True, padx=10)
+        choice = []
+
+        def ok(_=None):
+            sel = tv.selection()
+            if sel:
+                choice.append(runs[int(sel[0])])
+                top.destroy()
+
+        bf = ttk.Frame(top, padding=10)
+        bf.pack(fill="x")
+        ttk.Button(bf, text="되돌리기", command=ok, style="Accent.TButton").pack(side="right")
+        ttk.Button(bf, text="취소", command=top.destroy).pack(side="right", padx=4)
+        tv.bind("<Double-1>", ok)
+        top.bind("<Return>", ok)
+        top.bind("<Escape>", lambda e: top.destroy())
+        tv.selection_set("0")
+        tv.focus("0")
+        tv.focus_set()
+        top.grab_set()
+        self.root.wait_window(top)
+        return choice[0] if choice else None
+
+    def undo_run(self, path, sink=None, newest=True):
         try:
             items = read_run(path)
         except Exception as e:
             messagebox.showerror("되돌리기", f"실행 기록을 읽지 못했어요.\n{e}")
             return
-        stamp = os.path.basename(path)[:-len(".jsonl")]
-        when = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
-        if not messagebox.askyesno("되돌리기", f"{when} 실행에서 옮긴 {len(items)}개를 원래 자리로 돌려놓을까요?"):
+        kind, when = run_info(path)
+        text = f"{kind} · {when} 실행에서 옮긴 {len(items)}개를 원래 자리로 돌려놓을까요?"
+        if not newest:
+            text += "\n\n그 뒤에 한 실행이 있어요. 그 사이 다시 옮겨진 파일이나 원래 자리에 같은 이름이 생긴 파일은 건너뛰어요."
+        if not messagebox.askyesno("되돌리기", text):
             return
         self.start(lambda report: undo(path, report), len(items), "되돌리는 중", sink)
+
+    # ---------- 지난 자동 정리 알림 ----------
+    def update_banner(self):
+        for w in self.banner_buttons.winfo_children():
+            w.destroy()
+        info = read_auto_last()
+        if not info or info.get("seen") or not (info.get("moved") or info.get("failed") or info.get("error")):
+            self.banner.pack_forget()
+            return
+        run = os.path.join(run_dir(), info["run"]) if info.get("run") else ""
+        if info.get("error"):
+            text = f"자동 정리가 {info['time']}에 멈췄어요: {info['error']}"
+            bg, fg = "#FDECEA", "#8C1D18"
+        else:
+            text = f"자동 정리 {info['time']} · {info['moved']}개 옮김"
+            if info.get("failed"):
+                text += f" · 실패 {info['failed']}개"
+            if info.get("problems"):
+                text += f" · 읽지 못한 항목 {info['problems']}개"
+            if run and not os.path.exists(run):
+                text += " · 되돌림"
+            bg, fg = ("#FFF4E5", "#663C00") if info.get("failed") else ("#E8F0FE", "#174EA6")
+        self.banner.config(bg=bg)
+        self.banner_text.config(text=text, bg=bg, fg=fg)
+        buttons = []
+        if run and os.path.exists(run):
+            buttons += [("옮긴 파일 보기", lambda: self.show_run(run)), ("되돌리기", lambda: self.undo_run(run, newest=run == last_run()))]
+        if info.get("failed") or info.get("error") or info.get("problems"):
+            buttons.append(("로그 폴더", self.open_logs))
+        buttons.append(("확인", self.dismiss_banner))
+        for text, cmd in buttons:
+            ttk.Button(self.banner_buttons, text=text, command=cmd).pack(side="left", padx=(4, 0))
+        self.banner.pack(fill="x", padx=8, pady=(0, 4), before=self.bar)
+
+    def show_run(self, path):
+        """실행 기록에 남은 이동 내역을 결과표에 보여준다."""
+        if self.busy:
+            return
+        try:
+            items = read_run(path)
+        except Exception as e:
+            messagebox.showerror("실행 기록", f"실행 기록을 읽지 못했어요.\n{e}")
+            return
+        kind, when = run_info(path)
+        self.invalidate()
+        self.result.delete(*self.result.get_children())
+        for it in items:
+            self.result.insert("", "end", values=("", kind, os.path.basename(it["src"]), os.path.dirname(it["src"]), it["dest"], "옮김"))
+        self.status.config(text=f"{kind} {when}에 옮긴 {len(items)}개 · 미리보기를 누르면 다시 계획을 보여줘요")
+
+    def dismiss_banner(self):
+        info = read_auto_last()
+        if info:
+            info["seen"] = True
+            try:
+                with open(auto_last_path(), "w", encoding="utf-8") as f:
+                    json.dump(info, f, ensure_ascii=False)
+            except OSError:
+                pass
+        self.update_banner()
 
     # 실행 결과를 보여줄 곳 (sink): begin, add_row, set_status, finished
     def begin(self):
@@ -1630,6 +1871,7 @@ class App:
                     self.sink.set_status(text)
                     self.set_busy(False)
                     self.sink.finished()
+                    self.update_banner()
                     return
                 else:
                     self.sink.set_status(f"오류로 멈췄어요: {msg[1]}")
@@ -1659,7 +1901,9 @@ class App:
                 w.config(state="disabled")
             return
         ok, _ = schtasks("/Query", "/TN", TASK_NAME)
-        self.auto_state.config(text="등록됨 · 결과는 로그 폴더에" if ok else "등록 안 됨")
+        info = read_auto_last()
+        last = f" · 마지막 실행 {info['time']}" if info else " · 아직 실행 전"
+        self.auto_state.config(text="등록됨" + last if ok else "등록 안 됨")
 
     def auto_on(self):
         self.save()
@@ -1736,10 +1980,10 @@ class ProjectTab:
         return self.app.data["projects"]
 
     def build(self, page):
-        ttk.Label(page, foreground="gray", padding=(8, 8, 8, 0), justify="left", text=(
-            "진행 중인 프로젝트는 일상 정리에서 규칙보다 먼저 봐요. 키워드가 들어간 파일은 대상 기본폴더/project/이름 으로 모여요.\n"
+        fit(ttk.Label(page, foreground=HINT, padding=(8, 8, 8, 0), justify="left", text=(
+            "진행 중인 프로젝트는 정리할 때 규칙보다 먼저 봐요. 키워드가 들어간 파일은 대상 기본폴더/project/이름 으로 모여요.\n"
             "완료하면 폴더를 archive/project/이름 으로 옮기고, 그 뒤로는 파일을 모으지 않아요. "
-            "대청소에서는 완료한 프로젝트도 봐서 지난 파일을 archive로 보내요.")).pack(anchor="w")
+            "대청소에서는 완료한 프로젝트도 봐서 지난 파일을 archive로 보내요."))).pack(fill="x")
         paned = ttk.PanedWindow(page, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=8, pady=8)
 
@@ -1749,7 +1993,7 @@ class ProjectTab:
         for c, w in zip(cols, (140, 60, 200, 60, 90, 260)):
             self.tree.heading(c, text=c)
             self.tree.column(c, width=w, anchor="center" if c in ("상태", "파일 수", "마지막 파일") else "w")
-        self.tree.tag_configure("done", foreground="gray")
+        self.tree.tag_configure("done", foreground=MUTED)
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         lb = ttk.Frame(left)
@@ -1777,18 +2021,18 @@ class ProjectTab:
         self.t_kw.pack(side="left", fill="both", expand=True)
         ks.pack(side="left", fill="y")
         self.t_kw.bind("<<Modified>>", self.on_kw_modified)
-        ttk.Label(form, foreground="gray", text="한 줄에 하나 · 파일명에 하나만 들어 있어도 이 프로젝트로 모아요\n"
-                                                "예: 업그레이드, upgrade, 장비명, 고객사명").grid(row=2, column=1, sticky="w")
+        fit(ttk.Label(form, foreground=HINT, justify="left", text="한 줄에 하나 · 파일명에 하나만 들어 있어도 이 프로젝트로 모아요\n"
+                      "예: 업그레이드, upgrade, 장비명, 고객사명")).grid(row=2, column=1, sticky="we")
         ttk.Checkbutton(form, text="영문·숫자는 단어 단위로만", variable=self.f_word).grid(row=3, column=1, sticky="w", pady=(4, 0))
-        self.where = ttk.Label(form, foreground="gray", wraplength=340, justify="left")
-        self.where.grid(row=4, column=1, sticky="w", pady=(6, 0))
+        self.where = fit(ttk.Label(form, foreground=HINT, justify="left"))
+        self.where.grid(row=4, column=1, sticky="we", pady=(6, 0))
         fb = ttk.Frame(form)
         fb.grid(row=5, column=0, columnspan=2, sticky="we", pady=(10, 0))
         self.b_apply = ttk.Button(fb, text="적용", command=self.apply)
         self.b_apply.pack(side="right")
         self.b_cancel = ttk.Button(fb, text="취소", command=self.cancel)
         self.b_cancel.pack(side="right", padx=4)
-        self.msg = ttk.Label(fb, foreground="#c0392b", wraplength=260, justify="left")
+        self.msg = fit(ttk.Label(fb, justify="left"))
         self.msg.pack(side="left", fill="x", expand=True)
         form.columnconfigure(1, weight=1)
         form.rowconfigure(1, weight=1)
@@ -1847,7 +2091,7 @@ class ProjectTab:
         self.f_word.set(p["word"])
         self.loading = False
         self.set_dirty(False)
-        self.msg.config(text="")
+        say(self.msg, "")
         if i >= 0:
             extra = f" · 완료 {p['done']}" if p["status"] == "done" else ""
             self.where.config(text=f"위치: {self.folder(p) or '(대상 기본폴더를 먼저 지정하세요)'}\n등록 {p['created']}{extra}")
@@ -1889,13 +2133,13 @@ class ProjectTab:
         kws = keyword_list(self.t_kw.get("1.0", "end").splitlines())
         err = name_error(name)
         if err:
-            self.msg.config(text=err.replace("규칙명", "프로젝트 이름"))
+            say(self.msg, err.replace("규칙명", "프로젝트 이름"), True)
             return False
         if any(j != self.sel and p["name"].lower() == name.lower() for j, p in enumerate(self.projects)):
-            self.msg.config(text="같은 이름의 프로젝트가 있어요.")
+            say(self.msg, "같은 이름의 프로젝트가 있어요.", True)
             return False
         if not kws:
-            self.msg.config(text="키워드를 하나 이상 입력해 주세요.")
+            say(self.msg, "키워드를 하나 이상 입력해 주세요.", True)
             return False
         if self.sel < 0:
             self.projects.append(new_project(name, kws, self.f_word.get()))
@@ -1910,7 +2154,7 @@ class ProjectTab:
         self.sel = i
         self.refresh()
         self.load(i)
-        self.msg.config(text="적용했어요.")
+        say(self.msg, "적용했어요.")
         return True
 
     def cancel(self):
@@ -2005,6 +2249,7 @@ class CleanupTab:
         self.window = tk.StringVar(value=str(c["window"]))
         self.groups = None
         self.cache = {}
+        self.ov = {"checked": {}, "group": {}}  # 직접 고친 내용. 다시 분석해도 적용한다
         self.q = queue.Queue()
         self.build(parent)
         for v in (self.staging, self.output, self.window):
@@ -2026,19 +2271,19 @@ class CleanupTab:
         ttk.Spinbox(wf, from_=1, to=180, width=4, textvariable=self.window).pack(side="left")
         ttk.Label(wf, text="일 안에 만든 비슷한 이름의 파일은 한 묶음").pack(side="left", padx=4)
         top.columnconfigure(1, weight=1)
-        ttk.Label(top, foreground="gray", justify="left", text=(
-            "순서: 내용이 같은 파일은 _중복 → txt는 _텍스트모음 → '일상 정리' 탭의 규칙(미분류 제외) → 나머지는 이름과 시기로 묶어 tasks/연-월\n"
+        fit(ttk.Label(top, foreground=HINT, justify="left", text=(
+            "순서: 내용이 같은 파일은 _중복 → txt는 _텍스트모음 → '규칙' 탭의 규칙(미분류 제외) → 나머지는 이름과 시기로 묶어 tasks/연-월\n"
             "날짜는 파일명 → 위 폴더명 → 수정일 순서로 읽어요. 모은 폴더 바로 아래 폴더는 통째로 옮기고, '폴더 풀기'를 하면 안의 파일을 하나씩 정리해요.\n"
-            "규칙의 이동 위치가 비었거나 상대경로면 결과 폴더 아래로 가요. (예: 참고자료/방화벽/Palo)")
-        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+            "규칙의 이동 위치가 비었거나 상대경로면 결과 폴더 아래로 가요. (예: 참고자료/방화벽/Palo)"))
+        ).grid(row=3, column=0, columnspan=3, sticky="we", pady=(4, 0))
 
         bar = ttk.Frame(page, padding=(8, 4))
         bar.pack(fill="x")
         self.b_analyze = ttk.Button(bar, text="분석", command=self.analyze)
         self.b_analyze.pack(side="left")
-        self.b_run = ttk.Button(bar, text="실행", command=self.run)
+        self.b_run = ttk.Button(bar, text="실행", command=self.run, style="Accent.TButton")
         self.b_run.pack(side="left", padx=4)
-        self.b_undo = ttk.Button(bar, text="마지막 실행 되돌리기", command=lambda: self.app.undo(self))
+        self.b_undo = ttk.Button(bar, text="실행 되돌리기…", command=lambda: self.app.undo(self))
         self.b_undo.pack(side="left", padx=(0, 12))
         self.edit_buttons = []
         for text, cmd in (("묶음 이름 바꾸기", self.rename), ("묶음 합치기", self.merge), ("폴더 풀기/묶기", self.explode),
@@ -2049,6 +2294,9 @@ class CleanupTab:
         self.status = ttk.Label(page, text="모은 폴더와 결과 폴더를 정하고 분석을 누르세요.", padding=(8, 0))
         self.status.pack(fill="x")
 
+        fit(ttk.Label(page, foreground=HINT, padding=(8, 0, 8, 6), text=(
+            "✓ 칸을 누르거나 줄을 고르고 스페이스를 누르면 실행에서 빼거나 넣어요. "
+            "묶음 이름은 더블클릭으로 바꾸고, 여러 묶음이나 파일을 고른 뒤 '묶음 합치기'로 한 묶음에 넣어요."))).pack(side="bottom", fill="x")
         res = ttk.Frame(page, padding=8)
         res.pack(fill="both", expand=True)
         cols = ("✓", "날짜", "근거", "원래 위치", "이동 위치")
@@ -2058,8 +2306,8 @@ class CleanupTab:
         for c, w in zip(cols, (32, 85, 55, 220, 330)):
             self.tree.column(c, width=w, anchor="center" if c in ("✓", "날짜", "근거") else "w", stretch=c in ("원래 위치", "이동 위치"))
         self.set_headings(("✓", "날짜", "근거", "원래 위치", "이동 위치"))
-        self.tree.tag_configure("keep", foreground="gray")
-        self.tree.tag_configure("group", font=("TkDefaultFont", 10, "bold"))
+        self.tree.tag_configure("keep", foreground=MUTED)
+        self.tree.tag_configure("group", font=self.app.bold)
         self.tree.pack(side="left", fill="both", expand=True)
         sb = ttk.Scrollbar(res, command=self.tree.yview)
         sb.pack(side="left", fill="y")
@@ -2067,9 +2315,6 @@ class CleanupTab:
         self.tree.bind("<Button-1>", self.on_click)
         self.tree.bind("<space>", lambda e: self.toggle(self.tree.selection()))
         self.tree.bind("<Double-1>", self.on_double)
-        ttk.Label(page, foreground="gray", padding=(8, 0, 8, 6), text=(
-            "✓ 칸을 누르거나 줄을 고르고 스페이스를 누르면 실행에서 빼거나 넣어요. "
-            "묶음 이름은 더블클릭으로 바꾸고, 여러 묶음이나 파일을 고른 뒤 '묶음 합치기'로 한 묶음에 넣어요.")).pack(anchor="w")
 
     def set_headings(self, names):
         for c, n in zip(("✓", "날짜", "근거", "원래 위치", "이동 위치"), names):
@@ -2081,6 +2326,8 @@ class CleanupTab:
             window = max(1, int(self.window.get()))
         except ValueError:
             window = self.cfg["window"]
+        if norm(self.staging.get().strip()) != norm(self.cfg["staging"]):
+            self.ov = {"checked": {}, "group": {}}  # 다른 폴더면 고친 내용은 의미가 없다
         self.cfg.update(staging=self.staging.get().strip().replace("\\", "/"),
                         output=self.output.get().strip().replace("\\", "/"), window=window)
         self.app.save()
@@ -2088,7 +2335,13 @@ class CleanupTab:
     def invalidate(self):
         if self.groups is not None:
             self.groups = None
-            self.status.config(text="설정이나 규칙이 바뀌었어요. 분석을 다시 해 주세요.")
+            text = "설정이나 규칙이 바뀌었어요. 분석을 다시 해 주세요."
+            if self.edits():
+                text += f" 직접 고친 내용 {self.edits()}개는 다시 분석할 때 그대로 적용해요."
+            self.status.config(text=text)
+
+    def edits(self):
+        return len(self.ov["checked"]) + len(self.ov["group"])
 
     def set_busy(self, b):
         for w in [self.b_analyze, self.b_run] + self.edit_buttons:
@@ -2135,7 +2388,13 @@ class CleanupTab:
                     self.status.config(text=f"분석하다 멈췄어요: {msg[1]}")
                     return
                 self.groups = msg[1]
+                applied, missed = apply_overrides(self.groups, self.ov, self.cfg["output"])
                 self.fill()
+                if applied or missed:
+                    note = f" · 직접 고친 내용 {applied}개 다시 적용"
+                    if missed:
+                        note += f", {missed}개는 해당 항목이 없어 못 함"
+                    self.status.config(text=self.status.cget("text") + note)
                 if msg[2]:
                     messagebox.showwarning("읽지 못한 항목", "\n".join(msg[2][:20]))
                 return
@@ -2223,12 +2482,11 @@ class CleanupTab:
             g = self.groups[gi]
             if g["kind"] == "keep":
                 continue
-            if ii is None:
-                on = not all(it["checked"] for it in g["items"])
-                for it in g["items"]:
-                    it["checked"] = on
-            else:
-                g["items"][ii]["checked"] = not g["items"][ii]["checked"]
+            items = g["items"] if ii is None else [g["items"][ii]]
+            on = not all(it["checked"] for it in items)
+            for it in items:
+                it["checked"] = on
+                self.ov["checked"][it["path"]] = on
             touched.add(gi)
         for gi in touched:
             self.refresh_group(gi)
@@ -2241,6 +2499,7 @@ class CleanupTab:
             if g["kind"] != "keep":
                 for it in g["items"]:
                     it["checked"] = on
+                    self.ov["checked"][it["path"]] = on
                 self.refresh_group(gi)
         self.update_count()
 
@@ -2295,6 +2554,7 @@ class CleanupTab:
         g.update(label=label, folder=os.path.join(month_dir, name))
         for it in g["items"]:
             it["folder"] = g["folder"]
+            self.ov["group"][it["path"]] = label
         self.refresh_group(gi)
 
     def merge(self):
@@ -2335,6 +2595,8 @@ class CleanupTab:
         for it in picked:
             it["folder"] = tg["folder"]
             tg["items"].append(it)
+        for it in tg["items"]:
+            self.ov["group"][it["path"]] = tg["label"]
         tg["items"].sort(key=lambda it: it["date"])
         self.groups = [g for g in self.groups if g["items"]]
         self.fill(open_label=tg["label"])
@@ -2393,7 +2655,7 @@ class CleanupTab:
         self.status.config(text=text)
 
     def finished(self):
-        pass
+        self.ov = {"checked": {}, "group": {}}  # 옮긴 뒤라 예전 경로는 더 쓸 일이 없다
 
 
 if __name__ == "__main__":
