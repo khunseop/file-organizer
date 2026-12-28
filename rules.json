@@ -1,0 +1,74 @@
+{
+  "src": "C:/Users/me/Downloads",
+  "dst": "D:/작업",
+  "skip_today": false,
+  "dirs": true,
+  "rules": [
+    {
+      "name": "정책삭제",
+      "keywords": "정책삭제|삭제요청|정책 삭제",
+      "exts": "",
+      "date": "Y"
+    },
+    {
+      "name": "이슈",
+      "keywords": "이슈|장애|issue|incident",
+      "exts": "",
+      "date": "Y"
+    },
+    {
+      "name": "유지보수",
+      "keywords": "유지보수|정기점검|caseopen|case open|case_open|release note|releasenote|release_note|릴리즈노트|패치",
+      "exts": "",
+      "date": "M"
+    },
+    {
+      "name": "월보",
+      "keywords": "월보|월간보고",
+      "exts": "",
+      "date": "N"
+    },
+    {
+      "name": "주간보고",
+      "keywords": "주간보고|주보|weekly",
+      "exts": "",
+      "date": "N"
+    },
+    {
+      "name": "가이드",
+      "keywords": "가이드|guide|매뉴얼|manual|절차서",
+      "exts": "",
+      "date": "N"
+    },
+    {
+      "name": "현황",
+      "keywords": "현황|목록|inventory",
+      "exts": "",
+      "date": "N"
+    },
+    {
+      "name": "방화벽",
+      "keywords": "방화벽|FW|palo|NGF",
+      "exts": "",
+      "date": "N"
+    },
+    {
+      "name": "프록시",
+      "keywords": "프록시|proxy|SWG|skyhigh|menlo",
+      "exts": "",
+      "date": "N"
+    },
+    {
+      "name": "관제장비",
+      "keywords": "관제|TAP|IDS|sandbox|샌드박스",
+      "exts": "",
+      "date": "N"
+    },
+    {
+      "name": "미분류",
+      "keywords": "",
+      "exts": "",
+      "date": "M"
+    }
+  ]
+}
