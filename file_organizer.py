@@ -27,7 +27,8 @@ def new_rule(name="", keywords=None, exts=None, dest="", date="N", action="move"
 
 
 DEFAULT = {"sources": [], "dst": "", "skip_today": False, "dirs": True,
-           "rules": [new_rule(FALLBACK, date="Y")]}
+           "rules": [new_rule(FALLBACK, date="Y")],
+           "cleanup": {"staging": "", "output": "", "window": 14, "explode": []}}
 
 
 # ---------- 설정 ----------
@@ -64,6 +65,13 @@ def migrate(raw):
     data["dst"] = raw.get("dst", "") or ""
     data["skip_today"] = bool(raw.get("skip_today", False))
     data["dirs"] = bool(raw.get("dirs", True))
+    c = raw.get("cleanup") if isinstance(raw.get("cleanup"), dict) else {}
+    try:
+        window = max(1, int(c.get("window", 14)))
+    except (TypeError, ValueError):
+        window = 14
+    data["cleanup"] = {"staging": str(c.get("staging") or ""), "output": str(c.get("output") or ""),
+                       "window": window, "explode": [x for x in c.get("explode", []) if isinstance(x, str)]}
     rules, fallback = [], None
     for r in raw.get("rules", []):
         if not isinstance(r, dict):
@@ -136,7 +144,25 @@ def name_error(name):
 
 
 def rule_base(rule, dst):
-    return rule["dest"] or os.path.join(dst, rule["name"])
+    """이동 위치. 비었으면 dst/규칙명, 상대경로면 dst 아래."""
+    dest = rule["dest"]
+    if not dest:
+        return os.path.join(dst, rule["name"])
+    return dest if os.path.isabs(dest) else os.path.join(dst, dest)
+
+
+def dest_error(dest):
+    """규칙의 이동 위치 검사. 문제가 있으면 안내 문구."""
+    if not dest or os.path.isabs(dest):
+        return None
+    parts = [x for x in re.split(r"[\\/]+", dest) if x]
+    if not parts or any(x in (".", "..") for x in parts):
+        return "이동 위치에 . 이나 .. 은 쓸 수 없어요."
+    for x in parts:
+        err = name_error(x)
+        if err:
+            return "이동 위치의 폴더 이름: " + err.replace("규칙명", "폴더 이름")
+    return None
 
 
 def target_folder(rule, dst, mtime):
@@ -233,14 +259,15 @@ def check_settings(data):
                 return f"원본 폴더끼리 서로 안에 있으면 안 돼요:\n{a}\n{b}"
     dst = data["dst"].strip()
     movers = [r for r in data["rules"] if r["action"] == "move"]
-    if any(not r["dest"] for r in movers):
+    if any(not os.path.isabs(r["dest"]) for r in movers):
         if not dst:
-            return "대상 기본폴더를 지정해 주세요. (이동 위치가 비어 있는 규칙이 있어요)"
+            return "대상 기본폴더를 지정해 주세요. (이동 위치가 비었거나 상대경로인 규칙이 있어요)"
         if not os.path.isabs(dst):
             return f"대상 기본폴더는 전체 경로로 적어 주세요: {dst}"
     for r in movers:
-        if r["dest"] and not os.path.isabs(r["dest"]):
-            return f"'{r['name']}' 규칙의 이동 위치는 전체 경로로 적어 주세요: {r['dest']}"
+        err = dest_error(r["dest"])
+        if err:
+            return f"'{r['name']}' 규칙: {err}"
         base = rule_base(r, dst)
         for s in sources:
             if inside(base, s):
@@ -422,6 +449,334 @@ def undo(path, report=lambda row: None):
     return results, log.path, log.error
 
 
+# ---------- 대청소 ----------
+MIN_YEAR = 2015
+DATE_PATTERNS = [  # 위에서부터 먼저 본다
+    (re.compile(r"(?<!\d)(20\d{2})[-._ ]?(0[1-9]|1[0-2])[-._ ]?(0[1-9]|[12]\d|3[01])(?!\d)"), "ymd"),
+    (re.compile(r"(20\d{2})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일"), "ymd"),
+    (re.compile(r"(?<!\d)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)"), "yymmdd"),
+    (re.compile(r"(?<!\d)(20\d{2})[-._ ](0[1-9]|1[0-2])(?![-._ ]?\d)"), "ym"),
+    (re.compile(r"(20\d{2})\s*년\s*(\d{1,2})\s*월"), "ym"),
+]
+NOISE = re.compile(r"최최종|최종본?|수정본?|완료본?|초안|사본|복사본|백업|draft|final|copy|backup|회신|답장", re.I)
+VERSION = re.compile(r"(?<![a-z])(?:v|ver|rev)\.?\s*\d+(?:\.\d+)*", re.I)
+COPY_MARK = re.compile(r"\(\d+\)|사본|복사본|copy|- 복사", re.I)
+
+
+def find_date(text):
+    """글자 안의 날짜. 없으면 None. 6자리(YYMMDD)는 실제 날짜이고 2015년~오늘일 때만."""
+    today = datetime.date.today()
+    for pat, kind in DATE_PATTERNS:
+        for mt in pat.finditer(text):
+            g = [int(x) for x in mt.groups()]
+            try:
+                if kind == "yymmdd":
+                    d = datetime.date(2000 + g[0], g[1], g[2])
+                elif kind == "ymd":
+                    d = datetime.date(g[0], g[1], g[2])
+                else:
+                    d = datetime.date(g[0], g[1], 1)
+            except ValueError:
+                continue
+            if datetime.date(MIN_YEAR, 1, 1) <= d <= today:
+                return datetime.datetime(d.year, d.month, d.day)
+    return None
+
+
+def detect_date(name, parents, mtime, is_dir=False):
+    """(날짜, 근거) 파일명 → 위 폴더명(가까운 것부터) → 수정일"""
+    d = find_date(name if is_dir else os.path.splitext(name)[0])
+    if d:
+        return d, "폴더명" if is_dir else "파일명"
+    for p in parents:
+        d = find_date(p)
+        if d:
+            return d, "폴더명"
+    return mtime, "수정일"
+
+
+def display_name(name):
+    """묶음 이름: 날짜, 버전, (1), 최종 같은 말을 뺀 이름. 남는 게 없으면 None"""
+    s = os.path.splitext(name)[0]
+    for pat, _ in DATE_PATTERNS:
+        s = pat.sub(" ", s)
+    s = re.sub(r"\(\d+\)|\[\s*\d+\s*\]", " ", s)
+    s = VERSION.sub(" ", s)
+    s = NOISE.sub(" ", s)
+    s = re.sub(r"[\s_\-]\d{1,2}\s*$", " ", s)
+    s = "".join(c for c in s if c not in BAD_CHARS)
+    s = re.sub(r"[\s_\-.]+", " ", s).strip(" _-.()[]")
+    return s if len(re.sub(r"\W", "", s)) >= 2 else None
+
+
+def group_key(name):
+    d = display_name(name)
+    return re.sub(r"[\W_]+", "", d.lower()) if d else None
+
+
+def file_hash(path, cache):
+    st = os.stat(path)
+    key = (path, st.st_size, st.st_mtime)
+    if key not in cache:
+        import hashlib
+        h = hashlib.sha1()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        cache[key] = h.hexdigest()
+    return cache[key]
+
+
+def walk_files(top):
+    """top 아래 모든 파일 경로 (건너뛸 파일 제외)"""
+    for d, dirs, files in os.walk(top):
+        dirs[:] = sorted(x for x in dirs if not is_skipped(x))
+        for n in sorted(files):
+            if not is_skipped(n):
+                yield os.path.join(d, n)
+
+
+def scan_staging(staging, explode, report=lambda text: None):
+    """모은 폴더 읽기. (낱개 파일 목록, 묶음 폴더 목록, 문제 목록)
+    바로 아래 폴더는 묶음으로 두고, explode에 있는 폴더만 풀어서 안의 파일을 낱개로 본다."""
+    loose, bundles, problems = [], [], []
+
+    def add_file(path):
+        try:
+            st = os.stat(path)
+        except OSError as e:
+            problems.append(f"{path}: {e}")
+            return
+        rel = os.path.relpath(path, staging)
+        parents = [x for x in reversed(os.path.dirname(rel).replace("\\", "/").split("/")) if x]
+        loose.append({"path": path, "rel": rel, "name": os.path.basename(path), "parents": parents,
+                      "size": st.st_size, "mtime": datetime.datetime.fromtimestamp(st.st_mtime),
+                      "top": rel.replace("\\", "/").split("/")[0] if parents else None})
+
+    for e in sorted(os.scandir(staging), key=lambda x: x.name.lower()):
+        if is_skipped(e.name):
+            continue
+        try:
+            if e.is_dir():
+                if e.name in explode:
+                    for p in walk_files(e.path):
+                        add_file(p)
+                else:
+                    files = []
+                    latest = datetime.datetime.fromtimestamp(e.stat().st_mtime)
+                    for p in walk_files(e.path):
+                        try:
+                            st = os.stat(p)
+                        except OSError:
+                            continue
+                        files.append((p, st.st_size))
+                        latest = max(latest, datetime.datetime.fromtimestamp(st.st_mtime))
+                    bundles.append({"path": e.path, "name": e.name, "files": files, "mtime": latest})
+            elif e.is_file():
+                add_file(e.path)
+        except OSError as err:
+            problems.append(f"{e.path}: {err}")
+        report(f"읽는 중... 파일 {len(loose) + sum(len(b['files']) for b in bundles)}개")
+    return loose, bundles, problems
+
+
+def find_duplicates(loose, bundles, cache, report=lambda text: None):
+    """내용이 같은 파일 찾기. {옮길 낱개 파일 경로: 남기는 파일 경로}
+    묶음 폴더 안에 같은 파일이 있으면 그걸 남기고 낱개 쪽을 옮긴다. 묶음 폴더 안 파일은 옮기지 않는다."""
+    by_size = {}
+    for it in loose:
+        if it["size"] > 0:
+            by_size.setdefault(it["size"], []).append((it["path"], False, it))
+    for b in bundles:
+        for p, size in b["files"]:
+            if size > 0:
+                by_size.setdefault(size, []).append((p, True, None))
+    cands = [g for g in by_size.values() if len(g) > 1 and any(not inb for _, inb, _ in g)]
+    total, done, out = sum(len(g) for g in cands), 0, {}
+    for g in cands:
+        by_hash = {}
+        for p, inb, it in g:
+            try:
+                by_hash.setdefault(file_hash(p, cache), []).append((p, inb, it))
+            except OSError:
+                pass
+            done += 1
+            if done % 20 == 0:
+                report(f"중복 확인 중... {done} / {total}")
+        for same in by_hash.values():
+            if len(same) < 2:
+                continue
+            in_bundle = [p for p, inb, _ in same if inb]
+            loose_items = [it for _, inb, it in same if not inb]
+            if in_bundle:
+                keeper = in_bundle[0]
+                movers = loose_items
+            else:
+                loose_items.sort(key=lambda it: (bool(COPY_MARK.search(it["name"])), it["mtime"], len(it["name"])))
+                keeper = loose_items[0]["path"]
+                movers = loose_items[1:]
+            for it in movers:
+                out[it["path"]] = keeper
+    return out
+
+
+def build_cleanup(rules, cfg, loose, bundles, dups):
+    """미리보기용 묶음 목록. 각 묶음: {label, kind, folder, items}
+    kind: dup, txt, rule, keep, bundle, group, single"""
+    output, window = cfg["output"], datetime.timedelta(days=cfg["window"])
+    compiled = compile_rules([r for r in rules if r["name"] != FALLBACK])
+    groups, order = {}, []
+
+    def add(label, kind, folder, item):
+        if label not in groups:
+            groups[label] = {"label": label, "kind": kind, "folder": folder, "items": []}
+            order.append(label)
+        item["checked"] = kind != "keep"
+        groups[label]["items"].append(item)
+
+    pending = []
+    for it in loose:
+        it = dict(it, kind="file")
+        if it["path"] in dups:
+            it.update(date=it["mtime"], src="수정일", keeper=dups[it["path"]],
+                      folder=os.path.join(output, "_중복", os.path.dirname(it["rel"])))
+            add("_중복", "dup", os.path.join(output, "_중복"), it)
+            continue
+        it["date"], it["src"] = detect_date(it["name"], it["parents"], it["mtime"])
+        if it["name"].lower().endswith(".txt"):
+            it["folder"] = os.path.join(output, "_텍스트모음")
+            add("_텍스트모음", "txt", it["folder"], it)
+            continue
+        r = match_rule(compiled, it["name"], False)
+        if r and r["action"] == "keep":
+            it["folder"] = ""
+            add(f"그대로 둠: {r['name']}", "keep", "", it)
+        elif r:
+            it["folder"] = target_folder(r, output, it["date"])
+            add(f"규칙: {r['name']}", "rule", rule_base(r, output), it)
+        else:
+            pending.append(it)
+
+    for b in bundles:
+        d, src = detect_date(b["name"], [], b["mtime"], is_dir=True)
+        it = {"path": b["path"], "rel": b["name"], "name": b["name"], "parents": [], "kind": "bundle",
+              "date": d, "src": src, "count": len(b["files"])}
+        r = match_rule(compiled, b["name"], True)
+        if r and r["action"] == "keep":
+            it["folder"] = ""
+            add(f"그대로 둠: {r['name']}", "keep", "", it)
+        elif r:
+            it["folder"] = target_folder(r, output, d)
+            add(f"규칙: {r['name']}", "rule", rule_base(r, output), it)
+        else:
+            it["folder"] = os.path.join(output, "tasks", f"{d:%Y-%m}")
+            add(f"기존 폴더 → tasks/{d:%Y-%m}", "bundle", it["folder"], it)
+
+    # 이름이 다른 이름으로 시작하면(4글자 이상) 같은 키로 본다: 방화벽정책검토_재검토 → 방화벽정책검토
+    keys = {it["path"]: group_key(it["name"]) for it in pending}
+    roots = {}
+    for k in sorted({k for k in keys.values() if k}, key=len):
+        roots[k] = next((r for r in roots.values() if len(r) >= 4 and k.startswith(r)), k)
+    by_key = {}
+    for it in pending:
+        k = keys[it["path"]]
+        by_key.setdefault(roots.get(k), []).append(it)
+    task_groups, singles = [], []
+    for key, items in by_key.items():
+        items.sort(key=lambda it: it["date"])
+        runs, cur = [], [items[0]]
+        for it in items[1:]:
+            if key and it["date"] - cur[-1]["date"] <= window:
+                cur.append(it)
+            else:
+                runs.append(cur)
+                cur = [it]
+        runs.append(cur)
+        for run in runs:
+            (task_groups if key and len(run) > 1 else singles).append(run)
+    task_groups.sort(key=lambda run: run[0]["date"])
+    used = set()
+    for run in task_groups:
+        month = f"{run[0]['date']:%Y-%m}"
+        name = display_name(run[0]["name"])
+        base, n = name, 2
+        while (month, name.lower()) in used:
+            name, n = f"{base} ({n})", n + 1
+        used.add((month, name.lower()))
+        folder = os.path.join(output, "tasks", month, name)
+        for it in run:
+            it["folder"] = folder
+            add(f"tasks/{month}/{name}", "group", folder, it)
+    for run in sorted(singles, key=lambda run: run[0]["date"]):
+        for it in run:
+            month = f"{it['date']:%Y-%m}"
+            it["folder"] = os.path.join(output, "tasks", month)
+            add(f"tasks/{month} (낱개)", "single", it["folder"], it)
+
+    rank = {"dup": 0, "txt": 1, "rule": 2, "keep": 3, "bundle": 4, "group": 5, "single": 6}
+    out = [groups[k] for k in order]
+    out.sort(key=lambda g: (rank[g["kind"]], g["label"] if g["kind"] in ("rule", "keep") else ""))
+    return out
+
+
+def check_cleanup(cfg, rules):
+    staging, output = cfg["staging"], cfg["output"]
+    if not staging or not os.path.isdir(staging):
+        return "모은 폴더를 지정해 주세요."
+    if not output or not os.path.isabs(output):
+        return "결과 폴더를 전체 경로로 지정해 주세요."
+    if inside(output, staging) or inside(staging, output):
+        return "모은 폴더와 결과 폴더는 서로 안에 있으면 안 돼요."
+    for r in rules:
+        if r["name"] == FALLBACK or r["action"] != "move":
+            continue
+        err = dest_error(r["dest"])
+        if err:
+            return f"'{r['name']}' 규칙: {err}"
+        if inside(rule_base(r, output), staging):
+            return f"'{r['name']}' 규칙의 이동 위치가 모은 폴더 안에 있어요."
+    return None
+
+
+def write_csv(path, header, rows):
+    import csv
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(header)
+        w.writerows(rows)
+
+
+def execute_cleanup(groups, output, report=lambda row: None):
+    """체크된 항목을 옮기고 중복·텍스트 목록을 남긴다."""
+    todo, info = [], {}
+    for g in groups:
+        for it in g["items"]:
+            if it["checked"] and g["kind"] != "keep":
+                todo.append((g["label"], it["path"], it["folder"]))
+                info[it["path"]] = (g["kind"], it)
+    results, log, log_err = execute(todo, report)
+    dup_rows, txt_rows = [], []
+    for label, src, dest, state in results:
+        if state != "완료":
+            continue
+        kind, it = info[src]
+        if kind == "dup":
+            dup_rows.append([src, dest, it["keeper"], it["size"]])
+        elif kind == "txt":
+            txt_rows.append([dest, src, f"{it['date']:%Y-%m-%d}", it["src"]])
+    try:
+        if dup_rows:
+            write_csv(os.path.join(output, "_중복", "중복목록.csv"), ["원래 위치", "옮긴 위치", "남긴 파일", "크기"], dup_rows)
+        if txt_rows:
+            write_csv(os.path.join(output, "_텍스트모음", "텍스트목록.csv"), ["옮긴 위치", "원래 위치", "날짜", "날짜 근거"], txt_rows)
+    except OSError as e:
+        log_err = (log_err + " / " if log_err else "") + f"목록 저장 실패: {e}"
+    return results, log, log_err
+
+
 # ---------- 화면 ----------
 class App:
     def __init__(self, root):
@@ -460,7 +815,13 @@ class App:
             root.after(200, lambda: messagebox.showwarning("rules.json", notice))
 
     def build(self):
-        top = ttk.Frame(self.root, padding=8)
+        nb = ttk.Notebook(self.root)
+        nb.pack(fill="both", expand=True)
+        page = ttk.Frame(nb)
+        nb.add(page, text="일상 정리")
+        cpage = ttk.Frame(nb)
+        nb.add(cpage, text="대청소 (한 번에 정리)")
+        top = ttk.Frame(page, padding=8)
         top.pack(fill="x")
         ttk.Label(top, text="원본 폴더", width=12).grid(row=0, column=0, sticky="nw", pady=2)
         self.src_list = tk.Listbox(top, height=3, activestyle="none")
@@ -478,7 +839,7 @@ class App:
         ttk.Checkbutton(opt, text="폴더도 이동", variable=self.dirs).pack(side="left")
         ttk.Checkbutton(opt, text="오늘 수정한 파일 제외", variable=self.skip_today).pack(side="left", padx=12)
 
-        paned = ttk.PanedWindow(self.root, orient="horizontal")
+        paned = ttk.PanedWindow(page, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=8)
 
         left = ttk.LabelFrame(paned, text="규칙 (위에서부터 먼저 적용 · 미분류는 항상 마지막)", padding=6)
@@ -563,7 +924,7 @@ class App:
         form.rowconfigure(2, weight=1)
         paned.add(form, weight=2)
 
-        bar = ttk.Frame(self.root, padding=8)
+        bar = ttk.Frame(page, padding=8)
         bar.pack(fill="x")
         self.b_preview = ttk.Button(bar, text="미리보기", command=self.preview)
         self.b_preview.pack(side="left")
@@ -579,7 +940,7 @@ class App:
         self.status = ttk.Label(bar, text="")
         self.status.pack(side="right")
 
-        res = ttk.Frame(self.root, padding=(8, 0, 8, 8))
+        res = ttk.Frame(page, padding=(8, 0, 8, 8))
         res.pack(fill="both", expand=True)
         rcols = ("✓", "규칙", "이름", "원본 폴더", "이동 위치", "결과")
         self.result = ttk.Treeview(res, columns=rcols, show="headings", height=9)
@@ -593,8 +954,9 @@ class App:
         self.result.configure(yscrollcommand=rs.set)
         self.result.bind("<Button-1>", self.on_result_click)
         self.result.bind("<space>", lambda e: self.toggle(self.result.selection()))
-        ttk.Label(self.root, text="✓ 칸을 누르거나 줄을 고르고 스페이스를 누르면 실행에서 빼거나 넣을 수 있어요",
+        ttk.Label(page, text="✓ 칸을 누르거나 줄을 고르고 스페이스를 누르면 실행에서 빼거나 넣을 수 있어요",
                   foreground="gray", padding=(8, 0, 8, 6)).pack(anchor="w")
+        self.cleanup = CleanupTab(self, cpage)
 
     def pick(self, var):
         d = filedialog.askdirectory(initialdir=var.get() or None)
@@ -640,6 +1002,8 @@ class App:
 
     def invalidate(self):
         """설정이 바뀌면 미리보기와 건수는 더 이상 맞지 않는다."""
+        if hasattr(self, "cleanup"):
+            self.cleanup.invalidate()
         if self.plan is not None:
             self.plan = None
             self.status.config(text="설정이 바뀌었어요. 미리보기를 다시 해 주세요.")
@@ -663,7 +1027,7 @@ class App:
             where = "(그대로 두기)"
         else:
             dst = self.dst.get().strip()
-            where = rule_base(r, dst) if (r["dest"] or dst) else "(대상 기본폴더 없음)"
+            where = rule_base(r, dst) if (os.path.isabs(r["dest"]) or dst) else "(대상 기본폴더 없음)"
             if r["date"] != "N":
                 where += f"  [{DATE_LABELS[r['date']]}]"
         return cond, where
@@ -769,10 +1133,11 @@ class App:
             w.config(state=state)
         dst = self.dst.get().strip()
         name = r["name"] or "규칙명"
-        self.dest_hint.config(text=f"비우면 {os.path.join(dst, name)}" if dst else "비우면 대상 기본폴더/규칙명")
+        self.dest_hint.config(text=(f"비우면 {os.path.join(dst, name)}" if dst else "비우면 대상 기본폴더/규칙명")
+                              + " · 상대경로는 대상 기본폴더 아래")
         if keep:
             self.example.config(text="맞는 파일은 원본 폴더에 그대로 둬요. (아래 규칙으로도 넘어가지 않음)")
-        elif not r["dest"] and not dst:
+        elif not os.path.isabs(r["dest"]) and not dst:
             self.example.config(text="대상 기본폴더를 먼저 지정하세요.")
         else:
             r["name"] = name
@@ -790,8 +1155,8 @@ class App:
                 return "같은 이름의 규칙이 있어요."
             if not r["keywords"] and not r["exts"]:
                 return "키워드나 확장자 중 하나는 입력해 주세요."
-        if r["action"] == "move" and r["dest"] and not os.path.isabs(r["dest"]):
-            return "이동 위치는 전체 경로로 적어 주세요. (예: D:/작업/보고)"
+        if r["action"] == "move":
+            return dest_error(r["dest"])
         return None
 
     def apply(self):
@@ -961,7 +1326,7 @@ class App:
             return
         self.start(lambda report: execute(todo, report), len(todo), "옮기는 중")
 
-    def undo(self):
+    def undo(self, sink=None):
         if self.busy:
             return
         path = last_run()
@@ -977,14 +1342,30 @@ class App:
         when = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
         if not messagebox.askyesno("되돌리기", f"{when} 실행에서 옮긴 {len(items)}개를 원래 자리로 돌려놓을까요?"):
             return
-        self.start(lambda report: undo(path, report), len(items), "되돌리는 중")
+        self.start(lambda report: undo(path, report), len(items), "되돌리는 중", sink)
 
-    def start(self, job, total, label):
+    # 실행 결과를 보여줄 곳 (sink): begin, add_row, set_status, finished
+    def begin(self):
+        self.result.delete(*self.result.get_children())
+
+    def add_row(self, row):
+        rule, path, dest, state = row
+        self.result.insert("", "end", values=("", rule, os.path.basename(path), os.path.dirname(path), dest, state))
+        self.result.see(self.result.get_children()[-1])
+
+    def set_status(self, text):
+        self.status.config(text=text)
+
+    def finished(self):
+        pass
+
+    def start(self, job, total, label, sink=None):
         self.invalidate()
         self.set_busy(True)
-        self.result.delete(*self.result.get_children())
-        self.total, self.label = total, label
-        self.status.config(text=f"{label}... 0 / {total}")
+        self.sink = sink or self
+        self.sink.begin()
+        self.total, self.label, self.count = total, label, 0
+        self.sink.set_status(f"{label}... 0 / {total}")
 
         def work():
             try:
@@ -1001,21 +1382,20 @@ class App:
             while True:
                 msg = self.q.get_nowait()
                 if msg[0] == "row":
-                    rule, path, dest, state = msg[1]
-                    self.result.insert("", "end", values=("", rule, os.path.basename(path), os.path.dirname(path), dest, state))
-                    kids = self.result.get_children()
-                    self.result.see(kids[-1])
-                    self.status.config(text=f"{self.label}... {len(kids)} / {self.total}")
+                    self.count += 1
+                    self.sink.add_row(msg[1])
+                    self.sink.set_status(f"{self.label}... {self.count} / {self.total}")
                 elif msg[0] == "done":
                     _, results, log, log_err = msg
                     ok = sum(1 for r in results if r[3] in ("완료", "되돌림"))
                     text = f"완료 {ok} / 전체 {len(results)}"
                     text += f" · 로그 기록 실패: {log_err}" if log_err else f" · 로그 {log}"
-                    self.status.config(text=text)
+                    self.sink.set_status(text)
                     self.set_busy(False)
+                    self.sink.finished()
                     return
                 else:
-                    self.status.config(text=f"오류로 멈췄어요: {msg[1]}")
+                    self.sink.set_status(f"오류로 멈췄어요: {msg[1]}")
                     self.set_busy(False)
                     return
         except queue.Empty:
@@ -1026,10 +1406,13 @@ class App:
         self.busy = b
         for w in (self.b_preview, self.b_run, self.b_all, self.b_none):
             w.config(state="disabled" if b else "normal")
+        self.cleanup.set_busy(b)
         self.update_undo()
 
     def update_undo(self):
-        self.b_undo.config(state="normal" if not self.busy and last_run() else "disabled")
+        state = "normal" if not self.busy and last_run() else "disabled"
+        self.b_undo.config(state=state)
+        self.cleanup.b_undo.config(state=state)
 
     def open_logs(self):
         os.makedirs(LOGDIR, exist_ok=True)
@@ -1044,6 +1427,408 @@ class App:
         if not self.confirm_leave():
             return
         self.root.destroy()
+
+
+class CleanupTab:
+    """모은 폴더를 한 번에 정리: 중복 → txt 모으기 → 규칙 → 이름+시기로 묶기"""
+    PARTIAL = "◪"
+
+    def __init__(self, app, parent):
+        self.app = app
+        c = app.data["cleanup"]
+        self.staging = tk.StringVar(value=c["staging"])
+        self.output = tk.StringVar(value=c["output"])
+        self.window = tk.StringVar(value=str(c["window"]))
+        self.groups = None
+        self.cache = {}
+        self.q = queue.Queue()
+        self.build(parent)
+        for v in (self.staging, self.output, self.window):
+            v.trace_add("write", lambda *_: self.save_cfg())
+
+    @property
+    def cfg(self):
+        return self.app.data["cleanup"]
+
+    def build(self, page):
+        top = ttk.Frame(page, padding=8)
+        top.pack(fill="x")
+        for row, (label, var) in enumerate((("모은 폴더", self.staging), ("결과 폴더", self.output))):
+            ttk.Label(top, text=label, width=12).grid(row=row, column=0, sticky="w")
+            ttk.Entry(top, textvariable=var).grid(row=row, column=1, sticky="we", padx=4, pady=2)
+            ttk.Button(top, text="찾기", command=lambda v=var: self.app.pick(v)).grid(row=row, column=2)
+        wf = ttk.Frame(top)
+        wf.grid(row=2, column=1, sticky="w", pady=2)
+        ttk.Spinbox(wf, from_=1, to=180, width=4, textvariable=self.window).pack(side="left")
+        ttk.Label(wf, text="일 안에 만든 비슷한 이름의 파일은 한 묶음").pack(side="left", padx=4)
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, foreground="gray", justify="left", text=(
+            "순서: 내용이 같은 파일은 _중복 → txt는 _텍스트모음 → '일상 정리' 탭의 규칙(미분류 제외) → 나머지는 이름과 시기로 묶어 tasks/연-월\n"
+            "날짜는 파일명 → 위 폴더명 → 수정일 순서로 읽어요. 모은 폴더 바로 아래 폴더는 통째로 옮기고, '폴더 풀기'를 하면 안의 파일을 하나씩 정리해요.\n"
+            "규칙의 이동 위치가 비었거나 상대경로면 결과 폴더 아래로 가요. (예: 참고자료/방화벽/Palo)")
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        bar = ttk.Frame(page, padding=(8, 4))
+        bar.pack(fill="x")
+        self.b_analyze = ttk.Button(bar, text="분석", command=self.analyze)
+        self.b_analyze.pack(side="left")
+        self.b_run = ttk.Button(bar, text="실행", command=self.run)
+        self.b_run.pack(side="left", padx=4)
+        self.b_undo = ttk.Button(bar, text="마지막 실행 되돌리기", command=lambda: self.app.undo(self))
+        self.b_undo.pack(side="left", padx=(0, 12))
+        self.edit_buttons = []
+        for text, cmd in (("묶음 이름 바꾸기", self.rename), ("묶음 합치기", self.merge), ("폴더 풀기/묶기", self.explode),
+                          ("모두 선택", lambda: self.check_all(True)), ("모두 해제", lambda: self.check_all(False))):
+            b = ttk.Button(bar, text=text, command=cmd)
+            b.pack(side="left", padx=2)
+            self.edit_buttons.append(b)
+        self.status = ttk.Label(page, text="모은 폴더와 결과 폴더를 정하고 분석을 누르세요.", padding=(8, 0))
+        self.status.pack(fill="x")
+
+        res = ttk.Frame(page, padding=8)
+        res.pack(fill="both", expand=True)
+        cols = ("✓", "날짜", "근거", "원래 위치", "이동 위치")
+        self.tree = ttk.Treeview(res, columns=cols, show="tree headings", selectmode="extended")
+        self.tree.heading("#0", text="묶음 / 이름")
+        self.tree.column("#0", width=340)
+        for c, w in zip(cols, (32, 85, 55, 220, 330)):
+            self.tree.column(c, width=w, anchor="center" if c in ("✓", "날짜", "근거") else "w", stretch=c in ("원래 위치", "이동 위치"))
+        self.set_headings(("✓", "날짜", "근거", "원래 위치", "이동 위치"))
+        self.tree.tag_configure("keep", foreground="gray")
+        self.tree.tag_configure("group", font=("TkDefaultFont", 10, "bold"))
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(res, command=self.tree.yview)
+        sb.pack(side="left", fill="y")
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<space>", lambda e: self.toggle(self.tree.selection()))
+        self.tree.bind("<Double-1>", self.on_double)
+        ttk.Label(page, foreground="gray", padding=(8, 0, 8, 6), text=(
+            "✓ 칸을 누르거나 줄을 고르고 스페이스를 누르면 실행에서 빼거나 넣어요. "
+            "묶음 이름은 더블클릭으로 바꾸고, 여러 묶음이나 파일을 고른 뒤 '묶음 합치기'로 한 묶음에 넣어요.")).pack(anchor="w")
+
+    def set_headings(self, names):
+        for c, n in zip(("✓", "날짜", "근거", "원래 위치", "이동 위치"), names):
+            self.tree.heading(c, text=n)
+
+    # ---------- 설정 ----------
+    def save_cfg(self):
+        try:
+            window = max(1, int(self.window.get()))
+        except ValueError:
+            window = self.cfg["window"]
+        self.cfg.update(staging=self.staging.get().strip().replace("\\", "/"),
+                        output=self.output.get().strip().replace("\\", "/"), window=window)
+        self.app.save()
+
+    def invalidate(self):
+        if self.groups is not None:
+            self.groups = None
+            self.status.config(text="설정이나 규칙이 바뀌었어요. 분석을 다시 해 주세요.")
+
+    def set_busy(self, b):
+        for w in [self.b_analyze, self.b_run] + self.edit_buttons:
+            w.config(state="disabled" if b else "normal")
+
+    # ---------- 분석 ----------
+    def analyze(self):
+        if self.app.busy or not self.app.confirm_leave():
+            return
+        self.save_cfg()
+        err = check_cleanup(self.cfg, self.app.rules)
+        if err:
+            messagebox.showwarning("대청소", err)
+            return
+        cfg = json.loads(json.dumps(self.cfg))
+        rules = json.loads(json.dumps(self.app.rules))
+        self.app.set_busy(True)
+        self.tree.delete(*self.tree.get_children())
+        self.status.config(text="읽는 중...")
+
+        def work():
+            try:
+                say = lambda text: self.q.put(("progress", text))
+                loose, bundles, problems = scan_staging(cfg["staging"], set(cfg["explode"]), say)
+                dups = find_duplicates(loose, bundles, self.cache, say)
+                say("묶는 중...")
+                self.q.put(("done", build_cleanup(rules, cfg, loose, bundles, dups), problems))
+            except Exception as e:
+                self.q.put(("error", str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.app.root.after(100, self.poll)
+
+    def poll(self):
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                if msg[0] == "progress":
+                    self.status.config(text=msg[1])
+                    continue
+                self.app.set_busy(False)
+                if msg[0] == "error":
+                    self.status.config(text=f"분석하다 멈췄어요: {msg[1]}")
+                    return
+                self.groups = msg[1]
+                self.fill()
+                if msg[2]:
+                    messagebox.showwarning("읽지 못한 항목", "\n".join(msg[2][:20]))
+                return
+        except queue.Empty:
+            pass
+        self.app.root.after(100, self.poll)
+
+    # ---------- 목록 ----------
+    def short(self, path):
+        out = self.cfg["output"]
+        try:
+            rel = os.path.relpath(path, out)
+        except ValueError:
+            return path
+        return path if rel.startswith("..") else rel
+
+    def group_mark(self, g):
+        if g["kind"] == "keep":
+            return NOCHECK
+        n = sum(1 for it in g["items"] if it["checked"])
+        return CHECK if n == len(g["items"]) else (UNCHECK if n == 0 else self.PARTIAL)
+
+    def group_text(self, g):
+        return f"{g['label']}  ({len(g['items'])}개)"
+
+    def item_values(self, g, it):
+        mark = NOCHECK if g["kind"] == "keep" else (CHECK if it["checked"] else UNCHECK)
+        where = os.path.dirname(it["rel"]) or "(모은 폴더)"
+        return (mark, f"{it['date']:%Y-%m-%d}", it["src"], where, self.short(it["folder"]) if it["folder"] else "(그대로 둠)")
+
+    def fill(self, open_label=None):
+        self.set_headings(("✓", "날짜", "근거", "원래 위치", "이동 위치"))
+        self.tree.delete(*self.tree.get_children())
+        for gi, g in enumerate(self.groups):
+            gid = f"g{gi}"
+            self.tree.insert("", "end", iid=gid, text=self.group_text(g), open=g["label"] == open_label,
+                             values=(self.group_mark(g), "", "", "", self.short(g["folder"]) if g["folder"] else ""),
+                             tags=("group", "keep") if g["kind"] == "keep" else ("group",))
+            for ii, it in enumerate(g["items"]):
+                text = it["name"] + (f"  [폴더 · 파일 {it['count']}개]" if it["kind"] == "bundle" else "")
+                self.tree.insert(gid, "end", iid=f"i{gi}_{ii}", text=text, values=self.item_values(g, it),
+                                 tags=("keep",) if g["kind"] == "keep" else ())
+        self.update_count()
+
+    def update_count(self):
+        if self.groups is None:
+            return
+        kinds = {}
+        for g in self.groups:
+            kinds[g["kind"]] = kinds.get(g["kind"], 0) + len(g["items"])
+        moves = sum(1 for g in self.groups if g["kind"] != "keep" for it in g["items"] if it["checked"])
+        total = sum(kinds.values())
+        tasks = sum(1 for g in self.groups if g["kind"] == "group")
+        parts = [f"전체 {total}개 중 이동 예정 {moves}개", f"중복 {kinds.get('dup', 0)}", f"텍스트 {kinds.get('txt', 0)}",
+                 f"규칙 {kinds.get('rule', 0)}", f"기존 폴더 {kinds.get('bundle', 0)}",
+                 f"묶음 {tasks}개({kinds.get('group', 0)}개 파일)", f"낱개 {kinds.get('single', 0)}"]
+        if kinds.get("keep"):
+            parts.append(f"그대로 둠 {kinds['keep']}")
+        self.status.config(text=" · ".join(parts))
+
+    def locate(self, iid):
+        """iid → (묶음 번호, 항목 번호 또는 None)"""
+        if iid.startswith("g"):
+            return int(iid[1:]), None
+        gi, ii = iid[1:].split("_")
+        return int(gi), int(ii)
+
+    def refresh_group(self, gi):
+        g = self.groups[gi]
+        self.tree.item(f"g{gi}", text=self.group_text(g),
+                       values=(self.group_mark(g), "", "", "", self.short(g["folder"]) if g["folder"] else ""))
+        for ii, it in enumerate(g["items"]):
+            self.tree.item(f"i{gi}_{ii}", values=self.item_values(g, it))
+
+    # ---------- 고치기 ----------
+    def ready(self):
+        return self.groups is not None and not self.app.busy
+
+    def toggle(self, iids):
+        if not self.ready():
+            return
+        touched = set()
+        for iid in iids:
+            gi, ii = self.locate(iid)
+            g = self.groups[gi]
+            if g["kind"] == "keep":
+                continue
+            if ii is None:
+                on = not all(it["checked"] for it in g["items"])
+                for it in g["items"]:
+                    it["checked"] = on
+            else:
+                g["items"][ii]["checked"] = not g["items"][ii]["checked"]
+            touched.add(gi)
+        for gi in touched:
+            self.refresh_group(gi)
+        self.update_count()
+
+    def check_all(self, on):
+        if not self.ready():
+            return
+        for gi, g in enumerate(self.groups):
+            if g["kind"] != "keep":
+                for it in g["items"]:
+                    it["checked"] = on
+                self.refresh_group(gi)
+        self.update_count()
+
+    def on_click(self, e):
+        if self.tree.identify_region(e.x, e.y) == "cell" and self.tree.identify_column(e.x) == "#1":
+            iid = self.tree.identify_row(e.y)
+            if iid:
+                self.toggle([iid])
+                return "break"
+
+    def on_double(self, e):
+        iid = self.tree.identify_row(e.y)
+        if iid and iid.startswith("g") and self.tree.identify_column(e.x) == "#0" and self.groups:
+            if self.groups[self.locate(iid)[0]]["kind"] == "group":
+                self.tree.selection_set(iid)
+                self.rename()
+                return "break"
+
+    def ask_name(self, title, initial):
+        from tkinter import simpledialog
+        name = simpledialog.askstring(title, "묶음 이름 (폴더 이름이 돼요):", initialvalue=initial, parent=self.app.root)
+        if name is None:
+            return None
+        name = name.strip()
+        err = name_error(name)
+        if err:
+            messagebox.showwarning(title, err.replace("규칙명", "묶음 이름"))
+            return None
+        return name
+
+    def label_taken(self, label, skip=None):
+        return any(g["label"].lower() == label.lower() for g in self.groups if g is not skip)
+
+    def rename(self):
+        if not self.ready():
+            return
+        sel = [self.locate(i) for i in self.tree.selection()]
+        gis = {gi for gi, ii in sel if ii is None}
+        if len(gis) != 1 or self.groups[next(iter(gis))]["kind"] != "group":
+            messagebox.showinfo("묶음 이름 바꾸기", "tasks 아래 묶음을 하나 골라 주세요.")
+            return
+        gi = gis.pop()
+        g = self.groups[gi]
+        name = self.ask_name("묶음 이름 바꾸기", os.path.basename(g["folder"]))
+        if not name:
+            return
+        month_dir = os.path.dirname(g["folder"])
+        label = f"tasks/{os.path.basename(month_dir)}/{name}"
+        if self.label_taken(label, skip=g):
+            messagebox.showwarning("묶음 이름 바꾸기", "같은 달에 같은 이름의 묶음이 있어요. '묶음 합치기'를 쓰세요.")
+            return
+        g.update(label=label, folder=os.path.join(month_dir, name))
+        for it in g["items"]:
+            it["folder"] = g["folder"]
+        self.refresh_group(gi)
+
+    def merge(self):
+        if not self.ready():
+            return
+        sel = [self.locate(i) for i in self.tree.selection()]
+        movable = ("group", "single")
+        target = next((gi for gi, ii in sel if ii is None and self.groups[gi]["kind"] == "group"), None)
+        picked = []
+        for gi, ii in sel:
+            g = self.groups[gi]
+            if g["kind"] not in movable or gi == target:
+                continue
+            for it in (g["items"] if ii is None else [g["items"][ii]]):
+                if it not in picked:
+                    picked.append(it)
+        if not picked:
+            messagebox.showinfo("묶음 합치기", "tasks 아래의 묶음이나 낱개 파일을 두 개 이상 골라 주세요.\n"
+                                           "고른 것 중 첫 묶음으로 모으고, 묶음이 없으면 새 묶음을 만들어요.")
+            return
+        if target is None:
+            first = min(picked, key=lambda it: it["date"])
+            name = self.ask_name("새 묶음", display_name(first["name"]) or "")
+            if not name:
+                return
+            month = f"{first['date']:%Y-%m}"
+            label = f"tasks/{month}/{name}"
+            if self.label_taken(label):
+                messagebox.showwarning("묶음 합치기", "같은 달에 같은 이름의 묶음이 있어요. 그 묶음도 함께 골라 주세요.")
+                return
+            tg = {"label": label, "kind": "group", "folder": os.path.join(self.cfg["output"], "tasks", month, name), "items": []}
+            self.groups.append(tg)
+        else:
+            tg = self.groups[target]
+        for g in self.groups:
+            if g is not tg:
+                g["items"] = [it for it in g["items"] if not any(it is p for p in picked)]
+        for it in picked:
+            it["folder"] = tg["folder"]
+            tg["items"].append(it)
+        tg["items"].sort(key=lambda it: it["date"])
+        self.groups = [g for g in self.groups if g["items"]]
+        self.fill(open_label=tg["label"])
+        gi = self.groups.index(tg)
+        self.tree.selection_set(f"g{gi}")
+        self.tree.see(f"g{gi}")
+
+    def explode(self):
+        if not self.ready():
+            return
+        sel = [self.locate(i) for i in self.tree.selection()]
+        names, undo = set(), set()
+        for gi, ii in sel:
+            items = self.groups[gi]["items"] if ii is None else [self.groups[gi]["items"][ii]]
+            for it in items:
+                if it["kind"] == "bundle":
+                    names.add(it["name"])
+                elif it.get("top") in self.cfg["explode"]:
+                    undo.add(it["top"])
+        if not names and not undo:
+            messagebox.showinfo("폴더 풀기/묶기", "기존 폴더를 고르면 풀어서 안의 파일을 하나씩 정리해요.\n"
+                                            "푼 폴더에서 나온 파일을 고르면 다시 폴더째로 옮기게 돼요.")
+            return
+        self.cfg["explode"] = sorted((set(self.cfg["explode"]) | names) - undo)
+        self.app.save()
+        self.analyze()
+
+    # ---------- 실행 ----------
+    def run(self):
+        if self.app.busy or not self.app.confirm_leave():
+            return
+        if self.groups is None:
+            self.analyze()
+            return
+        n = sum(1 for g in self.groups if g["kind"] != "keep" for it in g["items"] if it["checked"])
+        if not n:
+            messagebox.showinfo("대청소", "옮길 항목이 없어요.")
+            return
+        if not messagebox.askyesno("대청소", f"{n}개를 결과 폴더로 옮길까요?\n{self.cfg['output']}"):
+            return
+        groups, output = self.groups, self.cfg["output"]
+        self.app.start(lambda report: execute_cleanup(groups, output, report), n, "옮기는 중", self)
+
+    # 실행 결과 표시 (App.start가 부른다)
+    def begin(self):
+        self.set_headings(("", "", "결과", "원래 위치", "옮긴 위치"))
+        self.tree.delete(*self.tree.get_children())
+
+    def add_row(self, row):
+        label, path, dest, state = row
+        iid = self.tree.insert("", "end", text=os.path.basename(path),
+                               values=("", "", state, os.path.dirname(path), self.short(dest)))
+        self.tree.see(iid)
+
+    def set_status(self, text):
+        self.status.config(text=text)
+
+    def finished(self):
+        pass
 
 
 if __name__ == "__main__":
